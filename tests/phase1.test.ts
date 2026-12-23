@@ -4,11 +4,11 @@ import {generateKeyPairSync,verify} from "node:crypto";
 import {price,qty,parsePrice,parseQty,formatQty,formatPrice,snap,notional,roundHalfEven} from "../src/core/fixed-point.js";
 import {KalshiAuth} from "../src/venues/kalshi/auth.js";
 import {PolyAuth} from "../src/venues/polymarket-us/auth.js";
-import {KalshiBooks,parseOrderbookFp} from "../src/venues/kalshi/market-stream.js";
+import {KalshiBooks,parseOrderbookFp,parseKalshiFill} from "../src/venues/kalshi/market-stream.js";
 import {kalshiPayload,KalshiExecutor} from "../src/venues/kalshi/executor.js";
 import {polyPayload,polyMaintenance} from "../src/venues/polymarket-us/executor.js";
 import {parsePolyBook} from "../src/venues/polymarket-us/market-stream.js";
-import {parsePolyPosition} from "../src/venues/polymarket-us/private-stream.js";
+import {parsePolyPosition,parsePolyFill} from "../src/venues/polymarket-us/private-stream.js";
 import {polyFee} from "../src/venues/polymarket-us/fees.js";
 import {kalshiFee} from "../src/venues/kalshi/fees.js";
 import {assertNonCrossing} from "../src/core/types.js";
@@ -52,5 +52,13 @@ test("fees use integer arithmetic",()=>{
  assert.equal(roundHalfEven(5n,2n),2n);assert.equal(roundHalfEven(7n,2n),4n);
  assert.equal(polyFee(price(5000),qty(10000),false),1_740_000n);assert.equal(polyFee(price(5000),qty(10000),true),0n);
  assert.equal(kalshiFee(price(5000),qty(10000),70_000n),1_750_000n);
+});
+test("private fill fees come from execution messages, not estimates",()=>{
+ const k=parseKalshiFill({type:"fill",msg:{trade_id:"f",order_id:"o",market_ticker:"m",book_side:"ask",yes_price_dollars:"0.4200",count_fp:"3.25",fee_cost:"0.000100",ts_ms:1000}});
+ assert.equal(k?.fee,100n);assert.equal(k?.side,"ASK");assert.equal(k?.qty,325);
+ const execution={id:"f",type:"EXECUTION_TYPE_PARTIAL_FILL",order:{id:"o",marketSlug:"m",intent:"ORDER_INTENT_BUY_SHORT"},lastShares:"0.25",lastPx:{value:"0.465",currency:"USD"},commissionNotionalCollected:{value:"-0.010000",currency:"USD"},transactTime:"2026-09-01T00:00:00Z"};
+ const p=parsePolyFill({orderSubscriptionUpdate:{execution}});
+ assert.equal(p?.side,"ASK");assert.equal(p?.fee,-10000n);assert.equal(p?.price,4650);
+ assert.throws(()=>parsePolyFill({orderSubscriptionUpdate:{execution:{...execution,commissionNotionalCollected:undefined}}}));
 });
 

@@ -1,6 +1,7 @@
 import {readFileSync,createReadStream,mkdirSync,writeFileSync} from "node:fs";
 import {createInterface} from "node:readline";
 import {join} from "node:path";
+import {pathToFileURL} from "node:url";
 import {getProfile,type MarketProfile} from "../config/profiles.js";
 import {EventBus} from "../core/event-bus.js";
 import {log} from "../core/logger.js";
@@ -95,12 +96,12 @@ async function record(soak:boolean){
   }
   let resolve!:()=>void;const done=new Promise<void>(r=>{resolve=r;});
   function stop(reason:string){
-    if(stopping)return;stopping=true;generation++;clearTimeout(reconnectTimer);clearTimeout(deadline);clearInterval(heartbeat);privateStream?.close();for(const ws of sockets)ws.close();
+    if(stopping)return;const privateReady=privateStream?.ready??false;stopping=true;generation++;clearTimeout(reconnectTimer);clearTimeout(deadline);clearInterval(heartbeat);privateStream?.close();for(const ws of sockets)ws.close();
     void writeQueue.then(()=>{
       const required=["kalshi","polymarket-us","brti-1","brti-5","coinbase","kraken","binance"];
       const duration=Date.now()-started;
       const fresh=required.every(k=>Date.now()-(last.get(k)??0)<60_000);
-      const report={reason,started,durationMs:duration,failures,counts:Object.fromEntries(counts),privateReady:privateStream?.ready??false,passed:soak&&duration>=48*3600_000&&failures===0&&fresh&&required.every(k=>(counts.get(k)??0)>0)};
+      const report={reason,started,durationMs:duration,failures,counts:Object.fromEntries(counts),privateReady,passed:soak&&reason==="soak duration ended"&&duration>=48*3600_000&&failures===0&&fresh&&privateReady&&required.every(k=>(counts.get(k)??0)>0)};
       mkdirSync(DATA,{recursive:true});writeFileSync(join(DATA,"soak-"+session+".json"),stringify(report));log("Recorder stopped",report);resolve();
     }).catch(()=>{process.exitCode=1;resolve();});
   }
@@ -207,5 +208,5 @@ async function main(){
   if(command==="live")throw new Error("Live execution disabled: venue integration is unverified");
   console.log("BRTI market maker | READ-ONLY / PAPER\nCommands: record, soak, replay <capture.jsonl> <manifest.json>, match <manifest.json>\nNo live orders are submitted.");
 }
-if(process.argv[1]&&import.meta.url===new URL("file:///"+process.argv[1].replace(/\\/g,"/").replace(/^\//,"")).href)void main().catch(e=>{console.error(e instanceof Error?e.message:"runtime error");process.exitCode=1;});
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)void main().catch(e=>{console.error(e instanceof Error?e.message:"runtime error");process.exitCode=1;});
 

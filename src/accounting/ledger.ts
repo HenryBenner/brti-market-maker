@@ -24,7 +24,7 @@ export class Ledger{
   addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt){return this.db.prepare("INSERT OR IGNORE INTO pnl VALUES(?,?,?,?)").run(id,atMs,bucket,String(amount)).changes!==0;}
   transaction<T>(fn:()=>T):T{this.db.exec("BEGIN IMMEDIATE");try{const r=fn();this.db.exec("COMMIT");return r;}catch(e){this.db.exec("ROLLBACK");throw e;}}
   recordFill(f:FillEvent,fair:PriceInt):boolean{
-    if(f.qty<=0||f.fee<0n)throw new Error("invalid execution fee or quantity");
+    if(f.qty<=0)throw new Error("invalid execution quantity");
     const id=f.venue+":"+f.fillId;
     return this.transaction(()=>{
       if(!this.record(id,"fill",f.atMs,f))return false;

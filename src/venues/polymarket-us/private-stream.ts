@@ -1,5 +1,5 @@
-import { parseQty } from "../../core/fixed-point.js";
-import type { Position } from "../../core/types.js";
+import { parseQty,parsePrice,decimalInt } from "../../core/fixed-point.js";
+import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,decimal,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { PolyClient } from "./client.js";
 export function parsePolyPosition(raw:unknown,marketId?:string):Position{
@@ -9,6 +9,19 @@ export function parsePositionSnapshot(raw:unknown):Position[]{
   const positions=object(raw).positions;
   if(Array.isArray(positions))return positions.map(p=>parsePolyPosition(p));
   return Object.entries(object(positions)).map(([id,p])=>parsePolyPosition(p,id));
+}
+export function parsePolyFill(raw:unknown):FillEvent|undefined{
+  const f=object(raw);if(!f.orderSubscriptionUpdate)return;
+  const x=object(object(f.orderSubscriptionUpdate).execution);
+  if(x.type!=="EXECUTION_TYPE_PARTIAL_FILL"&&x.type!=="EXECUTION_TYPE_FILL")return;
+  const order=object(x.order),intent=string(order.intent);
+  const side=intent==="ORDER_INTENT_BUY_LONG"||intent==="ORDER_INTENT_SELL_SHORT"?"BID":intent==="ORDER_INTENT_BUY_SHORT"||intent==="ORDER_INTENT_SELL_LONG"?"ASK":undefined;
+  if(!side)throw new Error("unknown PolyUS fill intent");
+  const fee=object(x.commissionNotionalCollected),px=object(x.lastPx);
+  if(fee.currency!=="USD"||px.currency!=="USD")throw new Error("invalid execution currency");
+  const atMs=Date.parse(string(x.transactTime)),size=parseQty(string(x.lastShares));
+  if(!Number.isSafeInteger(atMs)||size<=0)throw new Error("invalid PolyUS execution");
+  return {venue:"polymarket-us",marketId:string(order.marketSlug),orderId:string(order.id),fillId:string(x.id),side,price:parsePrice(decimal(px.value)),qty:size,fee:BigInt(decimalInt(decimal(fee.value),6)),atMs};
 }
 export class PolyPrivateStream{
   private socket?:WebSocket;
@@ -33,7 +46,13 @@ export class PolyPrivateStream{
     ws.addEventListener("close",()=>fail("PolyUS private stream closed"));ws.addEventListener("error",()=>fail("PolyUS private stream error"));return ws;
   }
   private apply(f:Record<string,unknown>){
-    if(f.positionSubscription){const x=object(f.positionSubscription);for(const p of array(x.positions??[])){const pos=parsePolyPosition(p);this.positions.set(pos.marketId,pos);}}
+    if(f.positionSubscription){
+      const x=object(f.positionSubscription);
+      const p=object(x.afterPosition);
+      const marketId=string(p.marketSlug??x.marketSlug);
+      const pos=parsePolyPosition(p,marketId);
+      this.positions.set(pos.marketId,pos);
+    }
     this.onFrame(f);
   }
   close(){this.generation++;this.bootstrapped=this.ordersReady=this.balanceReady=false;this.socket?.close();}

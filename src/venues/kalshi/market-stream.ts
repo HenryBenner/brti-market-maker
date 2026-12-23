@@ -1,5 +1,5 @@
-import { parsePrice,parseQty,qty,complement,type PriceInt,type QtyInt } from "../../core/fixed-point.js";
-import type { BookSnapshot,Level } from "../../core/types.js";
+import { parsePrice,parseQty,qty,complement,decimalInt,type PriceInt,type QtyInt } from "../../core/fixed-point.js";
+import type { BookSnapshot,Level,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { KalshiAuth } from "./auth.js";
 function levels(raw:unknown):Map<PriceInt,QtyInt>{
@@ -13,6 +13,14 @@ function snapshot(marketId:string,yes:Map<PriceInt,QtyInt>,no:Map<PriceInt,QtyIn
 }
 export function parseOrderbookFp(marketId:string,raw:unknown,atMs=Date.now()):BookSnapshot{
   const book=object(object(raw).orderbook_fp);return snapshot(marketId,levels(book.yes_dollars),levels(book.no_dollars),atMs);
+}
+export function parseKalshiFill(raw:unknown):FillEvent|undefined{
+  const f=object(raw);if(f.type!=="fill")return;
+  const m=object(f.msg),side=m.book_side;
+  if(side!=="bid"&&side!=="ask")throw new Error("unknown Kalshi fill side");
+  const atMs=Number(m.ts_ms),size=parseQty(string(m.count_fp));
+  if(!Number.isSafeInteger(atMs)||size<=0)throw new Error("invalid Kalshi fill");
+  return {venue:"kalshi",marketId:string(m.market_ticker),orderId:string(m.order_id),fillId:string(m.trade_id),side:side==="bid"?"BID":"ASK",price:parsePrice(string(m.yes_price_dollars)),qty:size,fee:BigInt(decimalInt(string(m.fee_cost),6)),atMs};
 }
 export class KalshiBooks {
   private books=new Map<string,{yes:Map<PriceInt,QtyInt>;no:Map<PriceInt,QtyInt>}>();
