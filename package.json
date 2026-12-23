@@ -14,6 +14,7 @@
     "soak": "node --env-file-if-exists=.env dist/app/orchestrator.js soak",
     "doctor": "node --env-file-if-exists=.env dist/app/orchestrator.js doctor",
     "scan": "node --env-file-if-exists=.env dist/app/orchestrator.js scan",
+    "poly-check": "node --env-file-if-exists=.env dist/app/poly-check.js",
     "paper": "node --env-file-if-exists=.env dist/app/orchestrator.js paper",
     "live": "node --env-file-if-exists=.env dist/app/orchestrator.js live"
   },

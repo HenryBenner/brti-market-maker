@@ -48,6 +48,15 @@ The discovery adapter uses paginated Kalshi series and PolyUS market listings. F
 
 Streaming paper uses the same OMS, capital reservations, pricing planner, and risk gating as live. It discovers markets and renews subscriptions every 15 seconds, consumes public order books and trades, and simulates FIFO placement and cancellation. It has no exchange-write transport. It starts with $250 in simulated capital per venue, estimates Kalshi maker fees from each series, and waits for authoritative settlement results. PolyUS estimated maker fees are zero before rebates. No touch fills are assumed. A trade through an active limit fully fills it at its resting price as a conservative adverse-selection assumption, while same-price prints consume FIFO. Real data still requires credentials and applicable market/feed access.
 
+The negative spread-plus-30s-markout circuit breaker waits for at least 30 distinct fills with recorded 30s markouts in the rolling one-hour window. Unexplained P&L checks remain active from startup. The sample minimum can be overridden via the third optional parameter to Ledger.circuitBreaker.
+
+To diagnose the PolyUS public stream with the production parsers, without placing orders:
+
+    npm run build
+    npm run poly-check -- <active-15m-market-slug>
+
+Alternatively set POLYMARKET_MARKET_SLUGS to a comma-separated list and run npm run poly-check without arguments. The command uses only PolyUS credentials, listens for 15 seconds after opening the socket, and prints book and trade counts per subscribed market. Zero valid trades is inconclusive. Out-of-scope and malformed prints are ignored with rate-limited logs; malformed subscribed books and real socket/subscription errors still fail closed and report their cause.
+
 Record and soak are read-only. They use explicit comma-separated KALSHI_MARKET_TICKERS and POLYMARKET_MARKET_SLUGS and rotate public capture JSONL at 128 MiB with bounded archives. The capture includes books, trades, BRTI observations, spot L2 and Coinbase/Kraken signed aggressor trades (Binance is optional). Soak defaults to 48 hours. SOAK_HOURS can shorten the run but cannot report a 48-hour pass. The fixed-subscription recorder does not roll contracts; use streaming paper for rolling discovery. Private payloads and secrets are never captured.
 
 The replay manifest is an array containing venue, market (actual exchange metadata), windowSeconds (Kalshi), and attestation (oracle CF_BRTI_60S, tieToYes true, kind, reviewed source, rangeUpperExclusive true for ranges). Replay expects chronological JSONL. Older captures use L2 OFI as a fallback, while new captures contain signed trade flows.

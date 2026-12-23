@@ -11,10 +11,11 @@ import {KalshiAuth} from "../venues/kalshi/auth.js";
 import {KALSHI_DEMO,KALSHI_PROD} from "../venues/kalshi/client.js";
 import {KalshiBooks,openKalshiStream} from "../venues/kalshi/market-stream.js";
 import {PolyClient} from "../venues/polymarket-us/client.js";
-import {openPolyMarketStream,parsePolyBook} from "../venues/polymarket-us/market-stream.js";
+import {openPolyMarketStream} from "../venues/polymarket-us/market-stream.js";
+export {polyTrade} from "../venues/polymarket-us/market-stream.js";
 import {PolyPrivateStream} from "../venues/polymarket-us/private-stream.js";
 import {polyMaintenance} from "../venues/polymarket-us/executor.js";
-import {object,decimal,string} from "../venues/common.js";
+import {object,string} from "../venues/common.js";
 import {openBrti,openSpotStreams,OracleState,type BrtiTick,type SpotTick} from "../pricing/brti-oracle-feed.js";
 import {aggressorSources,openAggressorStreams,type SpotTrade} from "../pricing/aggressor-flow.js";
 import {digitalFair} from "../pricing/twap-digital-model.js";
@@ -39,12 +40,6 @@ export function kalshiTrade(raw:unknown,atMs:number):ReplayEvent|undefined{
   const side=t.taker_book_side??(t.taker_side==="yes"?"bid":t.taker_side==="no"?"ask":null);
   if(side!=="bid"&&side!=="ask")throw new Error("unknown Kalshi trade direction");
   return {kind:"trade",atMs,venue:"kalshi",marketId:string(t.market_ticker),restingSide:side==="bid"?"ASK":"BID",price:parsePrice(string(t.yes_price_dollars)),qty:parseQty(string(t.count_fp))};
-}
-export function polyTrade(raw:unknown,atMs:number):ReplayEvent|undefined{
-  const f=object(raw);if(!f.trade)return;const t=object(f.trade),m=object(t.maker);
-  const intent=string(m.intent),side= intent==="ORDER_INTENT_BUY_LONG"||intent==="ORDER_INTENT_SELL_SHORT"?"BID":intent==="ORDER_INTENT_BUY_SHORT"||intent==="ORDER_INTENT_SELL_LONG"?"ASK":null;
-  if(!side)throw new Error("unknown PolyUS trade direction");
-  return {kind:"trade",atMs,venue:"polymarket-us",marketId:string(t.marketSlug),restingSide:side,price:parsePrice(decimal(object(t.price).value)),qty:parseQty(decimal(object(t.quantity).value))};
 }
 interface ManifestEntry {venue:Venue;market:unknown;attestation:SettlementAttestation;windowSeconds?:number}
 export function loadManifest(path:string):CanonicalContract[]{
@@ -86,10 +81,10 @@ async function record(soak:boolean){
       const trade=kalshiTrade(f,atMs);if(trade)write(trade,f);
       if(f.type==="market_lifecycle_v2")log("Kalshi lifecycle",{type:f.type});
     },disconnect));
-    sockets.push(openPolyMarketStream(poly.auth,slugs,f=>{
-      if(!check())return;const atMs=Date.now();
-      if(f.marketData){const b=parsePolyBook(f.marketData,atMs);void bus.emit("book",b);write({kind:"book",atMs,book:b},f);}
-      const trade=polyTrade(f,atMs);if(trade)write(trade,f);
+    sockets.push(openPolyMarketStream(poly.auth,slugs,(f,event)=>{
+      if(!check())return;
+      if(event.kind==="book")void bus.emit("book",event.book);
+      write(event,f);
     },disconnect));
     privateStream=new PolyPrivateStream(poly,()=>{if(check())bump("poly-private",Date.now());},disconnect);sockets.push(privateStream.connect());
     sockets.push(openBrti(brtiAuth,(tick,raw)=>{if(!check())return;bump("brti-"+tick.hz,tick.receivedMs);write({kind:"brti",atMs:tick.receivedMs,tick},raw);},disconnect));

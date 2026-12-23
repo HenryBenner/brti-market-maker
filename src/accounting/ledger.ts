@@ -61,10 +61,14 @@ export class Ledger{
     for(const row of this.db.prepare("SELECT bucket,amount FROM pnl WHERE at_ms>=?").all(since)){out[row.bucket as Bucket]+=BigInt(String(row.amount));}return out;
   }
   rollingVolume(since:number){return this.db.prepare("SELECT volume FROM fills WHERE at_ms>=?").all(since).reduce((n,r)=>n+BigInt(String(r.volume)),0n);}
-  circuitBreaker(since:number,threshold=5_000_000n){
+  circuitBreaker(since:number,threshold=5_000_000n,minMarkoutFills=30){
     const s=this.summary(since),volume=this.rollingVolume(since),unexplained=s.unexplained_pnl<0n?-s.unexplained_pnl:s.unexplained_pnl;
     const reasons:string[]=[];if(unexplained>threshold||(volume>0n&&unexplained*100n>volume*2n))reasons.push("unexplained PnL");
-    if(s.spread_pnl+s.markout_30s<0n)reasons.push("negative spread plus 30s markout");
+    if(s.spread_pnl+s.markout_30s<0n){
+      // Only distinct fills inside the rolling window with a recorded 30s markout qualify.
+      const {count}=this.db.prepare("SELECT COUNT(*) AS count FROM fills f JOIN pnl p ON p.id=f.id||':markout_30s' AND p.bucket='markout_30s' WHERE f.at_ms>=? AND p.at_ms>=?").get(since,since) as {count:number};
+      if(count>=minMarkoutFills)reasons.push("negative spread plus 30s markout");
+    }
     return reasons;
   }
 }

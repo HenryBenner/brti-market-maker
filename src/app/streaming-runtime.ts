@@ -11,7 +11,7 @@ import {KalshiAuth} from '../venues/kalshi/auth.js';
 import {KalshiClient,KALSHI_DEMO,KALSHI_PROD} from '../venues/kalshi/client.js';
 import {KalshiBooks,openKalshiStream,parseKalshiFill} from '../venues/kalshi/market-stream.js';
 import {PolyClient} from '../venues/polymarket-us/client.js';
-import {openPolyMarketStream,parsePolyBook} from '../venues/polymarket-us/market-stream.js';
+import {openPolyMarketStream} from '../venues/polymarket-us/market-stream.js';
 import {PolyPrivateStream,parsePolyFill,parsePositionSnapshot} from '../venues/polymarket-us/private-stream.js';
 import {kalshiAccount,polyAccount,kalshiOrder,polyOrder,settlement} from '../venues/account.js';
 import {createLiveTransport} from '../venues/live-transport.js';
@@ -22,7 +22,7 @@ import {aggressorSources,openAggressorStreams} from '../pricing/aggressor-flow.j
 import {ToxicityGuard,FlowZScore} from '../risk/toxicity-guard.js';
 import {QuotePlanner} from './quote-planner.js';
 import {PaperTransport} from '../sim/streaming-paper.js';
-import {kalshiTrade,polyTrade} from './orchestrator.js';
+import {kalshiTrade} from './orchestrator.js';
 import {polyMaintenance} from '../venues/polymarket-us/executor.js';
 const stringify=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x);
 function clients(live=false){
@@ -83,7 +83,7 @@ export async function runStreaming(live:boolean){
     const fail=(reason:string)=>{if(!valid()||marketFailure)return;marketFailure=true;void m.cancelAll(reason);if(live&&everReady)onFatal(reason);marketRetry=setTimeout(marketConnect,2000);};
     const tickers=contracts.filter(c=>c.venue==='kalshi').map(c=>c.marketId),slugs=contracts.filter(c=>c.venue==='polymarket-us').map(c=>c.marketId);
     if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){planner.book(b);paper?.step({kind:'book',atMs,book:b});}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},fail,()=>{},nativeSocket,false));
-    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,f=>{if(!valid())return;const atMs=Date.now();if(f.marketData){const b=parsePolyBook(f.marketData,atMs);planner.book(b);paper?.step({kind:'book',atMs,book:b});}const trade=polyTrade(f,atMs);if(trade)paper?.step(trade);},fail));
+    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book')planner.book(event.book);paper?.step(event);},fail));
   }
   function priceConnect(){
     clearTimeout(feedRetry);feedRetry=undefined;const gen=++feedGen;for(const ws of feedSockets)ws.close();feedSockets=[];feedFailure=false;planner.resetFeeds();for(const source of l2Flow.keys())l2Flow.set(source,new FlowZScore());

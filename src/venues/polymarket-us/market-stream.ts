@@ -1,5 +1,7 @@
 import { parsePrice,parseQty } from "../../core/fixed-point.js";
 import type { BookSnapshot,Level } from "../../core/types.js";
+import { logThrottled } from "../../core/logger.js";
+import type { ReplayEvent } from "../../sim/microstructure-replay.js";
 import { array,object,decimal,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { PolyAuth } from "./auth.js";
 export function parsePolyBook(raw:unknown,atMs=Date.now()):BookSnapshot{
@@ -9,10 +11,57 @@ export function parsePolyBook(raw:unknown,atMs=Date.now()):BookSnapshot{
   if(bids[0]&&asks[0]&&bids[0].price>=asks[0].price)throw new Error("crossed PolyUS book");
   return {venue:"polymarket-us",marketId:string(m.marketSlug),atMs,bids,asks};
 }
-export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Record<string,unknown>)=>void,onDisconnect:(s:string)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket){
+export function polyTrade(raw:unknown,atMs:number):Extract<ReplayEvent,{kind:"trade"}>|undefined{
+  const f=object(raw);if(!f.trade)return;const t=object(f.trade),m=object(t.maker);
+  const intent=string(m.intent),side=intent==="ORDER_INTENT_BUY_LONG"||intent==="ORDER_INTENT_SELL_SHORT"?"BID":intent==="ORDER_INTENT_BUY_SHORT"||intent==="ORDER_INTENT_SELL_LONG"?"ASK":null;
+  if(!side)throw new Error("unknown PolyUS trade direction");
+  const quantity=parseQty(decimal(typeof t.quantity==="object"?object(t.quantity).value:t.quantity));
+  if(quantity<=0)throw new Error("non-positive PolyUS trade quantity");
+  return {kind:"trade",atMs,venue:"polymarket-us",marketId:string(t.marketSlug),restingSide:side,price:parsePrice(decimal(object(t.price).value)),qty:quantity};
+}
+const errorMessage=(err:unknown)=>err instanceof Error?err.message:String(err);
+function marketSlug(raw:unknown):string|undefined{
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))return;
+  const slug=(raw as Record<string,unknown>).marketSlug;
+  return typeof slug==="string"&&slug.length?slug:undefined;
+}
+export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Record<string,unknown>,event:ReplayEvent)=>void,onDisconnect:(s:string)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket){
   const path="/v1/ws/markets",ws=factory("wss://api.polymarket.us"+path,auth.headers("GET",path));
-  ws.addEventListener("open",()=>{for(const type of ["MARKET_DATA","TRADE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type,marketSlugs:slugs}}));onOpen();});
-  ws.addEventListener("message",evt=>{try{const f=socketJson(evt.data);if(f.error)throw new Error("subscription error");onFrame(f);}catch{onDisconnect("PolyUS market frame error");ws.close();}});
-  ws.addEventListener("error",()=>onDisconnect("PolyUS market error"));ws.addEventListener("close",()=>onDisconnect("PolyUS market closed"));return ws;
+  const subscribed=new Set(slugs);let disconnected=false;
+  function disconnect(reason:string,close=false){
+    if(disconnected)return;disconnected=true;
+    try{onDisconnect(reason);}finally{if(close)ws.close();}
+  }
+  ws.addEventListener("open",()=>{try{for(const type of ["MARKET_DATA","TRADE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type,marketSlugs:[...subscribed]}}));onOpen();}catch(err){disconnect("PolyUS market subscription error: "+errorMessage(err),true);}});
+  ws.addEventListener("message",evt=>{
+    if(disconnected)return;
+    try{
+      const f=socketJson(evt.data),atMs=Date.now();
+      if(f.error)throw new Error("subscription error: "+(typeof f.error==="string"?f.error:JSON.stringify(f.error)));
+      if("marketData" in f){
+        const slug=marketSlug(f.marketData);
+        if(slug&&subscribed.has(slug)){
+          // A bad subscribed book must still fail closed; it is not safe to quote stale depth.
+          const book=parsePolyBook(f.marketData,atMs);
+          onFrame(f,{kind:"book",atMs,book});
+        }else if(!slug)logThrottled("PolyUS book ignored","missing-slug",{reason:"missing or invalid marketSlug"});
+      }
+      if("trade" in f){
+        const slug=marketSlug(f.trade);
+        if(!slug||!subscribed.has(slug)){
+          logThrottled("PolyUS trade ignored",slug?"unsubscribed":"missing-slug",{marketSlug:slug,reason:slug?"unsubscribed market":"missing or invalid marketSlug"});
+          return;
+        }
+        let trade:ReturnType<typeof polyTrade>;
+        try{trade=polyTrade(f,atMs);}catch(err){
+          // Isolate bad prints, not errors in downstream state or accounting callbacks.
+          logThrottled("PolyUS malformed trade ignored","malformed",{marketSlug:slug,reason:errorMessage(err)});
+          return;
+        }
+        if(trade)onFrame(f,trade);
+      }
+    }catch(err){disconnect("PolyUS market frame error: "+errorMessage(err),true);}
+  });
+  ws.addEventListener("error",()=>disconnect("PolyUS market error",true));ws.addEventListener("close",()=>disconnect("PolyUS market closed"));return ws;
 }
 

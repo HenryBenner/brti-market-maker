@@ -28,6 +28,30 @@ test("ledger persists idempotent fills and markouts in exact money units",()=>{
  assert(l.recordFill(f,price(5000)));assert(!l.recordFill(f,price(5000)));
  l.mark("kalshi","x",price(4800),5001,"mark");l.markout("kalshi","x",price(4800),5001);l.markout("kalshi","x",price(4700),30001);
  const s=l.summary();assert.equal(s.spread_pnl,100000n);assert.equal(s.inventory_pnl,-200000n);assert.equal(s.markout_5s,-200000n);assert.equal(s.markout_30s,-300000n);assert.equal(s.fees_pnl,-100n);
- assert(l.circuitBreaker(0).includes("negative spread plus 30s markout"));l.close();
+ assert(!l.circuitBreaker(0).includes("negative spread plus 30s markout"));
+ assert(l.circuitBreaker(0,5_000_000n,1).includes("negative spread plus 30s markout"));l.close();
+});
+test("markout breaker needs 30 distinct mature fills in the rolling window",()=>{
+ const l=new Ledger(":memory:"),reason="negative spread plus 30s markout";
+ try{
+   const f={venue:"kalshi" as const,marketId:"x",orderId:"oid",side:"BID" as const,price:price(4900),qty:qty(1000),fee:0n,atMs:1000};
+   for(let i=0;i<29;i++)assert(l.recordFill({...f,fillId:String(i)},price(5000)));
+   const last={...f,fillId:"29",atMs:2000};
+   assert(l.recordFill(last,price(5000)));assert(!l.recordFill(last,price(5000)));
+   l.markout("kalshi","x",price(4700),31000); // 29 mature fills, one pending.
+   l.markout("kalshi","x",price(4700),31001); // Repeated markouts cannot increase the sample.
+   const s=l.summary();assert(s.spread_pnl+s.markout_30s<0n);
+   assert(!l.circuitBreaker(0).includes(reason));
+   l.markout("kalshi","x",price(4700),32000);
+   assert(l.circuitBreaker(0).includes(reason));
+   assert(!l.circuitBreaker(1001).includes(reason)); // Old fills do not qualify even if marked recently.
+ }finally{l.close();}
+});
+test("unexplained PnL breaker stays active without mature fills",()=>{
+ const l=new Ledger(":memory:");
+ try{
+   l.addPnl("unexplained",1,"unexplained_pnl",-5_000_001n);
+   assert.deepEqual(l.circuitBreaker(0),["unexplained PnL"]);
+ }finally{l.close();}
 });
 
