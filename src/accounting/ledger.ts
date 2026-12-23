@@ -18,6 +18,8 @@ export interface FillContext{
 export interface RunConfig{
   startedAtMs:number;mode:"paper"|"live"|"replay";profile:string;
   kalshiKVolInt:number;kalshiToxBufferInt:number;polyKVolInt:number;polyToxBufferInt:number;paperBreakerMode:"observe"|"halt";
+  paperFillModel?:'conservative'|'legacy';paperPlaceLatencyMs?:number;paperCancelLatencyMs?:number;paperTrackBankroll?:boolean;
+  paperHardExpiryCutoff?:boolean;quoteCancelLeadMs?:number;gammaProtectWings?:boolean;
 }
 export interface BreakerEvent{
   atMs:number;scope:"combined"|"venue"|"window"|"market_window";venue?:Venue;marketId?:string;
@@ -47,7 +49,7 @@ export class Ledger{
     `);
     // Additive migration: never discard historical run data.
     this.transaction(()=>{
-      const addColumns=(table:"pnl"|"fills",columns:Record<string,string>)=>{
+      const addColumns=(table:"pnl"|"fills"|"run_config",columns:Record<string,string>)=>{
         const present=new Set(this.db.prepare("PRAGMA table_info("+table+")").all().map(r=>String(r.name)));
         let changed=false;
         for(const [name,type] of Object.entries(columns))if(!present.has(name)){this.db.exec("ALTER TABLE "+table+" ADD COLUMN "+name+" "+type);changed=true;}
@@ -55,6 +57,7 @@ export class Ledger{
       };
       const migrated=addColumns("pnl",{venue:"TEXT",market:"TEXT",fill_id:"TEXT"});
       addColumns("fills",{order_id:"TEXT",window_start_ms:"INTEGER",window_end_ms:"INTEGER",seconds_to_expiry:"REAL",fair_at_ms:"INTEGER",fair_age_ms:"INTEGER",book_at_ms:"INTEGER",book_age_ms:"INTEGER",book_bid:"INTEGER",book_ask:"INTEGER",book_mid:"REAL",quote_created_at_ms:"INTEGER",quote_age_ms:"INTEGER"});
+      addColumns('run_config',{paper_fill_model:'TEXT',paper_place_latency_ms:'INTEGER',paper_cancel_latency_ms:'INTEGER',paper_track_bankroll:'INTEGER',paper_hard_expiry_cutoff:'INTEGER',quote_cancel_lead_ms:'INTEGER',gamma_protect_wings:'INTEGER'});
       if(migrated){
         // Only backfill unambiguous exact fill-ID links, never infer an attribution from timestamps.
         this.db.exec(`UPDATE pnl AS p SET venue=f.venue,market=f.market,fill_id=f.id FROM fills AS f
@@ -72,7 +75,7 @@ export class Ledger{
   record(id:string,kind:string,atMs:number,payload:unknown){return this.db.prepare("INSERT OR IGNORE INTO events VALUES(?,?,?,?)").run(id,kind,atMs,safeJson(payload)).changes!==0;}
   order(state:OrderState){this.record(state.contract.venue+":"+state.clientId+":"+state.updatedMs+":"+state.status+":"+state.remaining+":"+state.venueOrderId,"order",state.updatedMs,state);}
   addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt,attribution:PnlAttribution={}){return this.db.prepare("INSERT OR IGNORE INTO pnl(id,at_ms,bucket,amount,venue,market,fill_id) VALUES(?,?,?,?,?,?,?)").run(id,atMs,bucket,String(amount),attribution.venue??null,attribution.market??null,attribution.fillId??null).changes!==0;}
-  recordRunConfig(c:RunConfig){return this.db.prepare("INSERT OR IGNORE INTO run_config VALUES(1,?,?,?,?,?,?,?,?)").run(c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode).changes!==0;}
+  recordRunConfig(c:RunConfig){const bool=(v:boolean|undefined)=>v===undefined?null:Number(v);return this.db.prepare("INSERT OR IGNORE INTO run_config(id,started_at_ms,mode,profile,kalshi_k_vol_int,kalshi_tox_buffer_int,poly_k_vol_int,poly_tox_buffer_int,paper_breaker_mode,paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,gamma_protect_wings) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode,c.paperFillModel??null,c.paperPlaceLatencyMs??null,c.paperCancelLatencyMs??null,bool(c.paperTrackBankroll),bool(c.paperHardExpiryCutoff),c.quoteCancelLeadMs??null,bool(c.gammaProtectWings)).changes!==0;}
   recordBreakerEvent(e:BreakerEvent){
     const s=e.snapshot,p=s.pnl;
     return this.db.prepare("INSERT INTO breaker_events(at_ms,scope,venue,market_id,window_start_ms,window_end_ms,seconds_to_expiry,fill_count,mature_fill_count,spread_pnl,markout_5s,markout_30s,inventory_pnl,unexplained_pnl,edge_pnl,transition,would_halt,breaker_mode,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -112,6 +115,11 @@ export class Ledger{
     }
   }
   markoutSettled(now:number){const marks=this.db.prepare("SELECT * FROM settled_marks WHERE settled_at<=? AND EXISTS (SELECT 1 FROM fills f WHERE f.venue=settled_marks.venue AND f.market=settled_marks.market AND (NOT EXISTS (SELECT 1 FROM pnl WHERE id=f.id||':markout_5s') OR NOT EXISTS (SELECT 1 FROM pnl WHERE id=f.id||':markout_30s')))").all(now) as unknown as {venue:Venue;market:string;fair:number}[];for(const m of marks)this.markout(m.venue,m.market,price(m.fair),now);}
+  /** Gross binary payout minus actual execution cost and fees, independent of model marks. */
+  settlementPnl(venue:Venue,market:string,yes:boolean):MoneyInt{
+    const rows=this.db.prepare("SELECT f.side,f.price,f.qty,p.amount AS fee_pnl FROM fills f LEFT JOIN pnl p ON p.id=f.id||':fee' WHERE f.venue=? AND f.market=?").all(venue,market) as unknown as {side:string;price:number;qty:number;fee_pnl:string|null}[];
+    return rows.reduce((sum,f)=>sum+BigInt((f.side==='BID')===yes?10000:0)*BigInt(f.qty)-BigInt(f.side==='BID'?f.price:10000-f.price)*BigInt(f.qty)+BigInt(f.fee_pnl??'0'),0n);
+  }
   settle(venue:Venue,market:string,yes:boolean,now:number){this.transaction(()=>{const id=venue+":"+market+":settlement";if(!this.record(id,"settlement",now,{yes}))return;this.mark(venue,market,price(yes?10000:0),now,id+":mark");this.markout(venue,market,price(yes?10000:0),now);this.db.prepare("INSERT OR IGNORE INTO settled_marks VALUES(?,?,?,?)").run(venue,market,yes?10000:0,now);this.db.prepare("DELETE FROM inventory WHERE venue=? AND market=?").run(venue,market);});}
   funding(id:string,venue:Venue,amount:MoneyInt,now:number){this.record(id,"funding",now,{venue,amount});}
   reconcile(id:string,actualEquityChangeNetFunding:MoneyInt,since:number,now:number){const s=this.summary(since);const expected=s.spread_pnl+s.inventory_pnl+s.fees_pnl;const delta=actualEquityChangeNetFunding-expected;this.addPnl(id,now,"unexplained_pnl",delta);return delta;}

@@ -1,6 +1,7 @@
 import {DEFAULT_MIN_MARKOUT_FILLS,type BreakerEvent,type Ledger,type RunConfig,type ScopeSnapshot} from "./ledger.js";
 import type {CanonicalContract,Venue} from "../core/types.js";
 import type {MarketProfile} from "../config/profiles.js";
+import {paperSettings,type PaperSettings} from '../config/paper.js';
 import {log} from "../core/logger.js";
 
 export type BreakerMode="observe"|"halt";
@@ -12,9 +13,10 @@ export function paperBreakerMode(mode:RunMode,env:NodeJS.ProcessEnv=process.env)
   if(value!=="observe"&&value!=="halt")throw new Error("PAPER_BREAKER_MODE must be observe or halt");
   return value;
 }
-export function startupConfig(mode:RunMode,profile:MarketProfile,breakerMode:BreakerMode,startedAtMs=Date.now()):RunConfig{
+export function startupConfig(mode:RunMode,profile:MarketProfile,breakerMode:BreakerMode,startedAtMs=Date.now(),paper:PaperSettings|undefined=paperSettings(mode,{})):RunConfig{
   return {startedAtMs,mode,profile:profile.id,kalshiKVolInt:profile.kVolInt?.kalshi??100,kalshiToxBufferInt:profile.toxBufferInt?.kalshi??0,
-    polyKVolInt:profile.kVolInt?.["polymarket-us"]??100,polyToxBufferInt:profile.toxBufferInt?.["polymarket-us"]??0,paperBreakerMode:mode==="paper"?breakerMode:"halt"};
+    polyKVolInt:profile.kVolInt?.["polymarket-us"]??100,polyToxBufferInt:profile.toxBufferInt?.["polymarket-us"]??0,paperBreakerMode:mode==="paper"?breakerMode:"halt",
+    ...(mode!=='live'&&paper?{paperFillModel:paper.fillModel,paperPlaceLatencyMs:paper.placeLatencyMs,paperCancelLatencyMs:paper.cancelLatencyMs,paperTrackBankroll:paper.trackBankroll,paperHardExpiryCutoff:paper.hardExpiryCutoff,quoteCancelLeadMs:paper.quoteCancelLeadMs,gammaProtectWings:paper.gammaProtectWings}:{})};
 }
 const OBSERVATION_INTERVAL_MS=5000, WORSEN_INTERVAL_MS=30000, WORSEN_MICROS=1_000_000n;
 const VENUES=["kalshi","polymarket-us"] as const;

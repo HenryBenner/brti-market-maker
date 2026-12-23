@@ -3,6 +3,7 @@ import {createInterface} from "node:readline";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
 import {getProfile,type MarketProfile} from "../config/profiles.js";
+import {paperSettings,type PaperSettings} from '../config/paper.js';
 import {EventBus} from "../core/event-bus.js";
 import {log} from "../core/logger.js";
 import {parsePrice,parseQty,price,qty,notional,complement,type QtyInt} from "../core/fixed-point.js";
@@ -113,7 +114,7 @@ async function record(soak:boolean){
   await done;
 }
 export class PaperEngine{
-  readonly sim=new MicrostructureReplay();
+  readonly sim:MicrostructureReplay;
   private readonly oracle=new OracleState();private readonly flow=new FlowZScore();private readonly tradeFlow=new Map([['coinbase',new FlowZScore()],['kraken',new FlowZScore()],['binance',new FlowZScore()]]);private actualFlow=false;
   private readonly books=new Map<string,BookSnapshot>();private readonly quotes=new Map<string,Quote>();
   private readonly net=new Map<string,QtyInt>();private readonly venueNet=new Map<string,QtyInt>();
@@ -123,15 +124,18 @@ export class PaperEngine{
   private readonly strategy:IQuotingStrategy;private fillCount=0;private quoteCount=0;
   private fair=new Map<string,{probability:number;varianceSeconds:number}>();private fairAtMs?:number;
   private started=false;
-  constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger){
+  constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger,private readonly settings:PaperSettings=paperSettings('replay',{})!){
+    this.sim=new MicrostructureReplay(settings.cancelLatencyMs,settings.placeLatencyMs,settings.fillModel);
     this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(profile.capitalCapMicros);
     for(const v of ["kalshi","polymarket-us"] as const)this.capital.updateBalance(v,profile.capitalCapMicros/2n,profile.capitalCapMicros/2n);
     this.strategy=profile.kinds.includes("UP_DOWN")?new CrossVenueMM():new StructuralLadderQuoter();
     const target={cancelSide:async(side:Side)=>{for(const o of this.sim.open)if(o.side===side)this.sim.cancel(o.id);},cancelAll:async()=>{for(const o of this.sim.open)this.sim.cancel(o.id);}};
-    this.guard=new ToxicityGuard([target],{gammaPauseSeconds:profile.gammaPauseSeconds,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10_000});
+    this.guard=new ToxicityGuard([target],{gammaPauseSeconds:profile.gammaPauseSeconds,gammaProtectWings:profile.gammaProtectWings,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10_000});
   }
   async step(e:CaptureEvent){
-    const now=e.atMs;this.sim.advance(now);
+    const now=e.atMs;
+    // A book at the exact activation instant must win over the prior snapshot.
+    if(e.kind==='book')this.sim.step(e);else this.sim.advance(now);
     if(e.kind==="disconnect"){this.guard.halt(e.reason);await Promise.resolve();return;}
     if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);if(e.tick.hz===5)this.guard.touch("brti",now);}
     if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.guard.touch(e.tick.source,now);}
@@ -155,7 +159,7 @@ export class PaperEngine{
     if(polyMaintenance(now))this.guard.halt("PolyUS maintenance");
     await Promise.resolve();
     // Market events advance the historical matching engine. Oracle updates do not manufacture trades.
-    if(e.kind==="book"||e.kind==="trade")this.sim.step(e);
+    if(e.kind==="trade")this.sim.step(e);
     for(;this.fillCount<this.sim.fills.length;this.fillCount++){
       const f=this.sim.fills[this.fillCount],q=this.quotes.get(f.id);if(!q)throw new Error("unknown simulated order");
       const mark=this.fair.get(q.contract.id),fairInt=price(Math.round((mark?.probability??q.price/10000)*10000));
@@ -168,7 +172,8 @@ export class PaperEngine{
     }
     const active=new Set(this.sim.open.map(o=>o.id));
     for(const q of this.quotes.values())if(!active.has(q.clientId)){
-      const o=this.registry.get(q.clientId);if(o&&o.status!=="FILLED")this.registry.transition(q.clientId,"CANCELED",now);
+      const o=this.registry.get(q.clientId),terminal=this.sim.terminal(q.clientId);if(o&&o.status!=="FILLED")this.registry.transition(q.clientId,terminal?.status??'CANCELED',now);
+      if(terminal){const detail={venue:q.contract.venue,market:q.contract.marketId,orderId:q.clientId,...terminal};this.ledger.record(q.contract.venue+':'+q.clientId+':paper-terminal',terminal.status==='REJECTED'?'paper_order_rejected':'paper_order_expired',terminal.atMs,detail);console.log('Paper order '+terminal.status.toLowerCase(),detail);}
       this.capital.release(q.clientId);this.quotes.delete(q.clientId);
     }
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;const p=price(Math.round(f.probability*10000));this.ledger.mark(c.venue,c.marketId,p,now,"mark:"+marketKey(c.venue,c.marketId)+":"+now);this.ledger.markout(c.venue,c.marketId,p,now);}
@@ -182,18 +187,18 @@ export class PaperEngine{
     for(const q of wanted){
       if([...this.quotes.values()].some(x=>slot(x)===slot(q)))continue;
       if(!this.capital.reserve(q))continue;
-      try{this.registry.submit([q],now);this.registry.acknowledge(q.clientId,q.clientId,now);this.quotes.set(q.clientId,q);this.sim.place({id:q.clientId,venue:q.contract.venue,marketId:q.contract.marketId,side:q.side,price:q.price,remaining:q.qty});this.quoteCount++;}
+      try{this.registry.submit([q],now);this.registry.acknowledge(q.clientId,q.clientId,now);this.quotes.set(q.clientId,q);this.sim.place({id:q.clientId,venue:q.contract.venue,marketId:q.contract.marketId,side:q.side,price:q.price,remaining:q.qty,expireAt:this.settings.hardExpiryCutoff?q.contract.windowEndMs-this.profile.cutoffSeconds*1000:undefined});this.quoteCount++;}
       catch{this.capital.release(q.clientId);this.guard.halt("OMS invariant");}
     }
   }
   report(){return {mode:"paper",quotes:this.quoteCount,fills:this.fillCount,openOrders:this.sim.open.length,halted:this.guard.isHalted,pnlMicros:this.ledger.summary(),netPositions:Object.fromEntries(this.net)};}
 }
 async function replay(path:string,manifest:string){
-  const profile=getProfile(process.env.PROFILE??"15m-canary"),contracts=loadManifest(manifest).filter(c=>profile.kinds.includes(c.kind)||profile.referenceKinds?.includes(c.kind));
+  const settings=paperSettings('replay')!,profile=getProfile(process.env.PROFILE??"15m-canary",settings),contracts=loadManifest(manifest).filter(c=>profile.kinds.includes(c.kind)||profile.referenceKinds?.includes(c.kind));
   if(profile.kinds.includes("UP_DOWN")&&!matchContracts(contracts).length)throw new Error("no exact cross-venue match");
   const ledger=new Ledger(join(DATA,"paper-"+Date.now()+".db"));
-  ledger.recordRunConfig(startupConfig("replay",profile,"halt"));
-  try{const paper=new PaperEngine(profile,contracts,ledger);let count=0,previous=0;
+  ledger.recordRunConfig(startupConfig("replay",profile,"halt",Date.now(),settings));
+  try{const paper=new PaperEngine(profile,contracts,ledger,settings);let count=0,previous=0;
     const lines=createInterface({input:createReadStream(path),crlfDelay:Infinity});
     for await(const line of lines){if(!line.trim())continue;const e=JSON.parse(line) as CaptureEvent;if(!Number.isSafeInteger(e.atMs)||e.atMs<previous)throw new Error("invalid replay timestamp");previous=e.atMs;await paper.step(e);count++;}
     console.log(stringify({events:count,...paper.report()}));

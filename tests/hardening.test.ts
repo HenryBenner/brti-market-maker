@@ -37,8 +37,8 @@ test('planner becomes ready with Coinbase/Kraken L2 and a single fresh aggressor
  p.trade({source:'coinbase',id:'x',atMs:25000,signedFlow:1});assert(p.calculate(25000,[c]).ready);
  p.forgetTrades('coinbase');assert(!p.calculate(25000,[c]).ready);
 });
-test('strict trade-through fills both sides, respects activation and cancel latency',()=>{
- for(const side of ['BID','ASK'] as const){const sim=new MicrostructureReplay(75,0);
+test('legacy strict trade-through fills both sides, respects activation and cancel latency',()=>{
+ for(const side of ['BID','ASK'] as const){const sim=new MicrostructureReplay(75,0,'legacy');
  const b:BookSnapshot={venue:'kalshi',marketId:'x',atMs:0,bids:[{price:price(4900),qty:qty(10000)}],asks:[{price:price(5100),qty:qty(10000)}]};
  sim.step({kind:'book',atMs:0,book:b});const limit=side==='BID'?4900:5100;
  sim.place({id:'x',venue:'kalshi',marketId:'x',side,price:price(limit),remaining:qty(500)});sim.cancel('x');

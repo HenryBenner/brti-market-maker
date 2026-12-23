@@ -1,6 +1,7 @@
 import {readFileSync,mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {getProfile} from '../config/profiles.js';
+import {paperSettings} from '../config/paper.js';
 import {decimalInt,price,qty} from '../core/fixed-point.js';
 import type {CanonicalContract,Quote,Venue} from '../core/types.js';
 import {log,logThrottled} from '../core/logger.js';
@@ -50,13 +51,13 @@ export async function scan(){
   console.log(stringify({profile:profile.id,candidates}));
 }
 export async function runStreaming(live:boolean){
-  const profile=getProfile(process.env.PROFILE??'15m-canary'),cap=live?executionCap():profile.capitalCapMicros,mode=live?'live':'paper',breakerMode=paperBreakerMode(mode);
+  const mode=live?'live':'paper',settings=paperSettings(mode),profile=getProfile(process.env.PROFILE??'15m-canary',settings),cap=live?executionCap():profile.capitalCapMicros,breakerMode=paperBreakerMode(mode);
   if(live&&process.env.LIVE_VENUE_SCHEMA_VERIFIED!=='1')throw new Error('live requires LIVE_VENUE_SCHEMA_VERIFIED=1 after authenticated test-environment order and cancel verification');
   const rules=loadRules(process.env.DISCOVERY_RULES??'config/discovery.local.json'),{k,p,brtiAuth,env}=clients(live);
   const initial=await discoverMarkets(k,p,rules,profile),sources=aggressorSources(),planner=new QuotePlanner(profile,sources),asset=profile.assets?.[0]??'BTC';
   if(!initial.length)log('No reviewed eligible contracts yet; discovery will retry');
   const path=join(process.env.DATA_DIR??'data',(live?'live-':'stream-paper-')+Date.now()+'.db');mkdirSync(process.env.DATA_DIR??'data',{recursive:true});const ledger=new Ledger(path);
-  ledger.recordRunConfig(startupConfig(mode,profile,breakerMode));
+  ledger.recordRunConfig(startupConfig(mode,profile,breakerMode,Date.now(),settings));
   const paperBreaker=live?undefined:new PaperBreaker(ledger,breakerMode);
   let contracts=initial,manager:LiveManager|undefined,privateStream:PolyPrivateStream|undefined,kalshiPrivateReady=false;
   let stopping=false,privateClosed=false,marketGen=0,feedGen=0,marketSockets:WebSocket[]=[],feedSockets:WebSocket[]=[],privateSockets:WebSocket[]=[];
@@ -67,14 +68,14 @@ export async function runStreaming(live:boolean){
   const feeSchedules=live?new Map():new Map(await Promise.all(profile.kalshiSeries.map(async s=>[s,await loadKalshiFees(k.request,s)] as const)));
   const paper=live?undefined:new PaperTransport(cap,(q,size)=>{
     if(q.contract.venue!=='kalshi')return 0n;const series=q.contract.marketId.split('-')[0],f=feeSchedules.get(series);return f?kalshiFee(q.price,size,f.makerRatePpm):0n;
-  });
+  },settings!,profile.cutoffSeconds);
   const onFatal=(reason:string)=>{manager?.halt(reason);log('Feed or account safety halt',{reason});};
   const snapshot=live?await Promise.all([kalshiAccount(k),polyAccount(p)]):await paper!.accounts();
   if(live&&snapshot.some(a=>a.orders.length||a.positions.some(x=>x.netYes!==0)))throw new Error('live requires flat dedicated accounts, with no open orders');
   const transport=paper??await createLiveTransport(k,p,()=>privateStream?.ready===true,Number(process.env.LIVE_GROUP_LIMIT_CONTRACTS??10),()=>manager?.contracts??[]);
   manager=new LiveManager(transport,ledger,cap,Date.now,message=>logThrottled(message,message,undefined,2000));manager.bootstrap(snapshot);manager.track(contracts);if(paper)paper.manager=manager;
   const m=manager;
-  const guard=new ToxicityGuard([{cancelSide:(side,reason)=>m.cancelSide(side,reason),cancelAll:async reason=>{m.halt(reason);await m.waitEmergency();}}],{gammaPauseSeconds:profile.gammaPauseSeconds,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10000},e=>onFatal(String(e)));
+  const guard=new ToxicityGuard([{cancelSide:(side,reason)=>m.cancelSide(side,reason),cancelAll:async reason=>{m.halt(reason);await m.waitEmergency();}}],{gammaPauseSeconds:profile.gammaPauseSeconds,gammaProtectWings:profile.gammaProtectWings,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10000},e=>onFatal(String(e)));
   const l2Flow=new Map([['coinbase',new FlowZScore()],['kraken',new FlowZScore()]]);
   function fastRisk(now:number,z=0,depleted=false){
     if(m.halted)return; // The emergency halt already cancels and prevents new orders.
@@ -121,7 +122,8 @@ export async function runStreaming(live:boolean){
   const canQuote=()=>runtimeQuoteBlocks(runtimeState(Date.now())).length===0;
   function readiness(now:number,state=runtimeState(now)){
     const pricing=planner.diagnostics(now,contracts,latestPlan);
-    return {blockedBy:[...runtimeQuoteBlocks(state),...pricing.reasons],runtime:{...state,discoveryError},pricing};
+    const paperBankroll=settings?.trackBankroll?Object.fromEntries((['kalshi','polymarket-us'] as const).map(venue=>[venue,{bankrollMicros:String(m.capital.paperBankroll(venue)),availableMicros:String(m.capital.available(venue)),quotePaused:m.capital.paperBankroll(venue)===0n,reason:m.capital.paperBankroll(venue)===0n?'paper bankroll depleted':undefined}])):undefined;
+    return {blockedBy:[...runtimeQuoteBlocks(state),...pricing.reasons],runtime:{...state,discoveryError},pricing,paperBankroll};
   }
   marketConnect();priceConnect();privateConnect();
   const tick=setInterval(()=>{
@@ -133,7 +135,7 @@ export async function runStreaming(live:boolean){
       for(const c of contracts){const f=plan.fair.get(c.id);if(f)m.setFair(c.venue,c.marketId,price(Math.round(f.probability*10000)),now);}
       // Paper-only: strict integrity is checked every quote tick; edge observations use the previous 5s cadence.
       paperBreaker?.evaluate(now,m.contracts,reason=>m.halt(reason));
-      const state=runtimeState(now),ready=plan.ready&&plan.eligible.length>0&&runtimeQuoteBlocks(state).length===0;latestReady=ready;desired=ready?plan.wanted.filter(q=>!guard.blockedSide(q.side,now)):[];if(ready)everReady=true;
+      const state=runtimeState(now),ready=plan.ready&&plan.eligible.length>0&&runtimeQuoteBlocks(state).length===0;latestReady=ready;desired=ready?plan.wanted.filter(q=>!guard.blockedSide(q.side,now)&&m.capital.paperBankroll(q.contract.venue)!==0n):[];if(ready)everReady=true;
       // Separate watchdog cancellation runs even when a REST submission is still outstanding.
       if(!ready){
         const diagnostic=readiness(now,state),key=m.halted?'halted:'+m.reason:diagnostic.blockedBy.join('|');

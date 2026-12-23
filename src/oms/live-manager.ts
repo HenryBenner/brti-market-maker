@@ -7,6 +7,9 @@ import {OrderRegistry} from './order-registry.js';
 import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
 
 export interface LiveTransport {
+  /** Set only by the exchange-free paper transport. */
+  paperTrackBankroll?:boolean;
+  paperQuoteCancelLeadMs?:number;
   place(q:Quote):Promise<string>;
   placeBatch?(venue:Venue,quotes:readonly Quote[]):Promise<ReadonlyMap<string,string>>;
   cancelBatch?(venue:Venue,orders:readonly OrderState[]):Promise<unknown>;
@@ -32,7 +35,7 @@ export class LiveManager{
   private readonly sideEpoch:Record<Side,number>={BID:0,ASK:0};
   private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
-  constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error){this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n);}
+  constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error){this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n,transport.paperTrackBankroll===true);}
   get halted(){return !!this.failure;}
   get reason(){return this.failure;}
   get submitting(){return this.busy||this.placing.size>0;}
@@ -46,6 +49,7 @@ export class LiveManager{
     for(const a of accounts){this.capital.updateBalance(a.venue,a.total,a.free);this.initial.set(a.venue,a.total);}this.armed=true;
   }
   private now(){return this.clock();}
+  private beforeCutoff(q:Quote){return this.now()<q.contract.windowEndMs-15000-(this.transport.paperQuoteCancelLeadMs??0);}
   private key(venue:Venue,id:string){return venue+':'+id;}
   onFill(f:FillEvent){
     const seen=this.key(f.venue,f.fillId);if(this.seen.has(seen))return;
@@ -89,7 +93,7 @@ export class LiveManager{
     const quotes:Quote[]=[],epochs=new Map<string,number>();
     if(this.halted||!this.armed)return;
     for(const q of candidates){
-      if(!ready(q)||this.halted||!this.capital.reserve(q))continue;
+      if(!ready(q)||(this.transport.paperQuoteCancelLeadMs!==undefined&&!this.beforeCutoff(q))||this.halted||!this.capital.reserve(q))continue;
       try{this.registry.submit([q],this.now());}catch(e){this.capital.release(q.clientId);throw e;}
       quotes.push(q);epochs.set(q.clientId,this.sideEpoch[q.side]);
     }
@@ -139,6 +143,9 @@ export class LiveManager{
   async quote(wanted:readonly Quote[],ready:(q?:Quote)=>boolean){
     if(this.busy)return;this.busy=true;
     try{
+      // Depletion is venue-local, not an OMS integrity failure. Cancel that
+      // venue's outstanding orders while preserving the other venue's quotes.
+      wanted=wanted.filter(q=>this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
       const cancel:OrderState[]=[],reductions:Promise<unknown>[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));
@@ -156,7 +163,7 @@ export class LiveManager{
         for(let i=0;i<eligible.length;i+=size){
           if(this.halted||!ready())break;
           const active=this.registry.active;
-          const chunk=eligible.slice(i,i+size).filter(q=>this.now()<q.contract.windowEndMs-15000&&ready(q)&&!active.some(o=>slot(o)===slot(q)||(o.contract.venue===q.contract.venue&&o.contract.marketId===q.contract.marketId&&o.side!==q.side&&(q.side==='BID'?q.price>=o.price:q.price<=o.price))));
+          const chunk=eligible.slice(i,i+size).filter(q=>this.beforeCutoff(q)&&ready(q)&&!active.some(o=>slot(o)===slot(q)||(o.contract.venue===q.contract.venue&&o.contract.marketId===q.contract.marketId&&o.side!==q.side&&(q.side==='BID'?q.price>=o.price:q.price<=o.price))));
           await this.placeMany(chunk,ready);
         }
       }));
@@ -191,8 +198,14 @@ export class LiveManager{
   }
   settle(c:CanonicalContract,yes:boolean){
     const key=marketKey(c.venue,c.marketId);if(this.settled.has(key)||this.registry.active.some(o=>marketKey(o.contract.venue,o.contract.marketId)===key))return;
-    const net=this.venueNet.get(key)??0;this.ledger.settle(c.venue,c.marketId,yes,this.now());this.venueNet.set(key,qty(0));this.net.set(c.id,qty((this.net.get(c.id)??0)-net));
-    this.capital.settle(c.venue,c.eventId,this.committed.get(key)??0n);this.committed.delete(key);this.settled.add(key);
+    const before=this.capital.paperBankroll(c.venue),realized=before===undefined?0n:this.ledger.settlementPnl(c.venue,c.marketId,yes);
+    const now=this.now(),net=this.venueNet.get(key)??0;this.ledger.settle(c.venue,c.marketId,yes,now);this.venueNet.set(key,qty(0));this.net.set(c.id,qty((this.net.get(c.id)??0)-net));
+    this.capital.settle(c.venue,c.eventId,this.committed.get(key)??0n,realized);this.committed.delete(key);this.settled.add(key);
+    if(before!==undefined){const after=this.capital.paperBankroll(c.venue)!;this.ledger.record(key+':paper-bankroll','paper_bankroll_settlement',now,{venue:c.venue,market:c.marketId,before,realizedPnl:realized,after,netEquity:this.capital.paperNetEquity(c.venue),available:this.capital.available(c.venue)});
+      this.report('Paper bankroll settlement '+c.venue+' bankroll_micros='+after+' realized_pnl_micros='+realized);
+      if(after===0n&&before>0n){this.report('Paper bankroll depleted: '+c.venue+'; venue quoting paused');void this.cancelMany(this.registry.active.filter(o=>o.contract.venue===c.venue));}
+      else if(before===0n&&after>0n)this.report('Paper bankroll restored: '+c.venue+'; venue quoting resumed');
+    }
   }
   hasExposure(c:CanonicalContract){return !this.settled.has(marketKey(c.venue,c.marketId))&&this.committed.has(marketKey(c.venue,c.marketId));}
 }

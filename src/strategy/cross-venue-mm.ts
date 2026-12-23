@@ -6,10 +6,10 @@ import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js";
 export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   const market=marketKey(c.venue,c.marketId),book=ctx.books.get(market),fair=ctx.fair.get(c.id);
-  if(!book||!fair||!c.active||ctx.now-book.atMs>ctx.profile.maxFeedAgeMs||ctx.now>=c.windowEndMs-ctx.profile.cutoffSeconds*1000||ctx.now<c.windowStartMs||ctx.halted)return [];
+  if(!book||!fair||!c.active||ctx.now-book.atMs>ctx.profile.maxFeedAgeMs||ctx.now>=c.windowEndMs-ctx.profile.cutoffSeconds*1000-(ctx.profile.quoteCancelLeadMs??0)||ctx.now<c.windowStartMs||ctx.halted)return [];
   if(c.venue==="polymarket-us"&&polyMaintenance(ctx.now))return [];
   const tau=(c.windowEndMs-ctx.now)/1000;
-  if(tau<=ctx.profile.gammaPauseSeconds&&fair.probability>.2&&fair.probability<.8)return [];
+  if(tau<=ctx.profile.gammaPauseSeconds&&(ctx.profile.gammaProtectWings||(fair.probability>.2&&fair.probability<.8)))return [];
   const net=ctx.netYes.get(c.id)??qty(0),localNet=ctx.venueYes.get(market)??qty(0);
   const centers=quoteCenters(fair.probability,net,ctx.profile.clipMin,ctx.profile.inventoryGamma,fair.varianceSeconds,ctx.profile.minHalfSpreadInt,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
   const results:Quote[]=[];
