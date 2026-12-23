@@ -1,4 +1,5 @@
 import { object,string,decimal,array,nativeSocket,socketJson,type SocketFactory } from "../venues/common.js";
+import type { SpotAsset } from "./aggressor-flow.js";
 import type { KalshiAuth } from "../venues/kalshi/auth.js";
 export interface BrtiTick { atMs:number; receivedMs:number; value:number; hz:1|5; trailingAverage?:number; aligned?:{startMs:number;endMs:number;count:number;average:number} }
 export function parseBrti(raw:unknown,receivedMs=Date.now()):BrtiTick|undefined{
@@ -30,6 +31,7 @@ export class OracleState{
   private brti?:BrtiTick;private seconds=new Map<number,number>();
   private spots=new Map<SpotSource,SpotTick>();private returns:number[]=[];private previousSecond?:number;
   private lastSecondMs=-Infinity;
+  reset(){this.brti=undefined;this.spots.clear();this.seconds.clear();this.returns=[];this.previousSecond=undefined;this.lastSecondMs=-Infinity;}
   ingestBrti(t:BrtiTick){
     if(t.hz===5&&(!this.brti||t.atMs>=this.brti.atMs))this.brti=t;
     if(t.hz===1&&t.atMs>this.lastSecondMs){
@@ -43,7 +45,8 @@ export class OracleState{
   snapshot(now:number,endMs:number,beta=0.5){
     if(!this.brti||now-this.brti.receivedMs>1500||now-this.brti.atMs>1500)throw new Error("stale BRTI");
     const fresh=[...this.spots.values()].filter(s=>now-s.atMs<=1500);
-    if(!fresh.some(s=>s.source==="coinbase")||!fresh.some(s=>s.source==="kraken")||!fresh.some(s=>s.source==="binance"))throw new Error("stale constituent feeds");
+    if(!fresh.some(s=>s.source==="coinbase")||!fresh.some(s=>s.source==="kraken"))throw new Error("stale constituent feeds");
+    if(now-this.lastSecondMs>1500)throw new Error("stale BRTI 1Hz");
     if(this.returns.length<20)throw new Error("volatility warmup");
     const leads=fresh.filter(s=>s.source!=="binance").map(s=>(s.bid+s.ask)/2);
     const lead=leads.reduce((a,b)=>a+b,0)/leads.length;
@@ -60,8 +63,9 @@ export class SpotBook{
   private bids=new Map<number,number>();private asks=new Map<number,number>();private previous?:SpotTick;
   constructor(readonly source:SpotSource){}
   update(rows:readonly {side:"bid"|"ask";price:number;qty:number}[],atMs:number,reset=false,signedFlow=0):SpotTick|undefined{
-    if(reset){this.bids.clear();this.asks.clear();}
+    if(reset){this.bids.clear();this.asks.clear();this.previous=undefined;}
     for(const r of rows){if(!Number.isFinite(r.price)||!Number.isFinite(r.qty)||r.price<=0||r.qty<0)throw new Error("invalid spot level");const m=r.side==="bid"?this.bids:this.asks;if(r.qty===0)m.delete(r.price);else m.set(r.price,r.qty);}
+    if(this.source==="kraken"){for(const [levels,descending] of [[this.bids,true],[this.asks,false]] as const)for(const p of [...levels.keys()].sort((a,b)=>descending?b-a:a-b).slice(10))levels.delete(p);}
     if(!this.bids.size||!this.asks.size)return;
     const bid=Math.max(...this.bids.keys()),ask=Math.min(...this.asks.keys()),bidQty=this.bids.get(bid)!,askQty=this.asks.get(ask)!;
     if(bid>=ask)return;
@@ -70,26 +74,22 @@ export class SpotBook{
     this.previous=tick;return tick;
   }
 }
-export function openSpotStreams(onTick:(tick:SpotTick,raw:unknown)=>void,onDisconnect:(reason:string)=>void):WebSocket[]{
+export function openSpotStreams(onTick:(tick:SpotTick,raw:unknown)=>void,onDisconnect:(reason:string)=>void,asset:SpotAsset="BTC",factory:SocketFactory=nativeSocket):WebSocket[]{
   const specs=[
-    {source:"coinbase" as const,url:"wss://advanced-trade-ws.coinbase.com",subscribe:{type:"subscribe",product_ids:["BTC-USD"],channel:"level2"}},
-    {source:"kraken" as const,url:"wss://ws.kraken.com/v2",subscribe:{method:"subscribe",params:{channel:"book",symbol:["BTC/USD"],depth:10}}},
-    {source:"binance" as const,url:"wss://stream.binance.com:9443/ws/btcusdt@depth5@100ms",subscribe:null}
+    {source:"coinbase" as const,url:"wss://advanced-trade-ws.coinbase.com",subscribe:{type:"subscribe",product_ids:[asset+"-USD"],channel:"level2"}},
+    {source:"kraken" as const,url:"wss://ws.kraken.com/v2",subscribe:{method:"subscribe",params:{channel:"book",symbol:[asset+"/USD"],depth:10}}}
   ];
   return specs.map(spec=>{
-    const ws=new WebSocket(spec.url),book=new SpotBook(spec.source);
+    const ws=factory(spec.url,{}),book=new SpotBook(spec.source);
     ws.addEventListener("open",()=>{if(spec.subscribe)ws.send(JSON.stringify(spec.subscribe));});
     ws.addEventListener("message",e=>{try{
-      const f=socketJson(e.data),now=Date.now();
+      const f=socketJson(e.data),now=Date.now();if(f.success===false||f.type==="error")throw new Error("spot subscription failure");
       if(spec.source==="coinbase"&&f.channel==="l2_data"){
         for(const event of array(f.events)){const ev=object(event);const rows=array(ev.updates).map(r=>{const x=object(r);return {side:x.side==="bid"?"bid" as const:"ask" as const,price:Number(x.price_level),qty:Number(x.new_quantity)};});const t=book.update(rows,now,ev.type==="snapshot");if(t)onTick(t,f);}
       }else if(spec.source==="kraken"&&f.channel==="book"){
         for(const event of array(f.data)){const ev=object(event);const rows=(["bids","asks"] as const).flatMap(k=>array(ev[k]??[]).map(r=>{const x=object(r);return {side:k==="bids"?"bid" as const:"ask" as const,price:Number(x.price),qty:Number(x.qty)};}));const t=book.update(rows,now,f.type==="snapshot");if(t)onTick(t,f);}
-      }else if(spec.source==="binance"&&f.bids&&f.asks){
-        const rows=(["bids","asks"] as const).flatMap(k=>array(f[k]).map(r=>{const [p,q]=array(r);return {side:k==="bids"?"bid" as const:"ask" as const,price:Number(p),qty:Number(q)};}));const t=book.update(rows,now,true);if(t)onTick(t,f);
       }
     }catch{onDisconnect(spec.source+" spot frame error");ws.close();}});
     ws.addEventListener("error",()=>onDisconnect(spec.source+" spot error"));ws.addEventListener("close",()=>onDisconnect(spec.source+" spot disconnected"));return ws;
   });
 }
-

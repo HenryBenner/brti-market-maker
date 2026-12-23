@@ -13,6 +13,13 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
   const ke=new KalshiExecutor(k.request,group),pe=new PolyExecutor(p.request,polyReady);
   const accounts=()=>Promise.all([kalshiAccount(k),polyAccount(p)]);
   return {
+    deferCancelConfirmation:true,
+    async placeBatch(venue,quotes){
+      if(venue==='kalshi'){const rows=array(object(await ke.batchCreate(quotes)).orders).map(object),ids=new Map<string,string>();for(const row of rows){if(row.error)throw new Error('Kalshi batch create rejected');const client=string(row.client_order_id);if(!quotes.some(q=>q.clientId===client)||ids.has(client))throw new Error('unmatched Kalshi batch response');ids.set(client,string(row.order_id));}return ids;}
+      const ids=array(object(await pe.create(quotes)).createdOrderIds);if(ids.length!==quotes.length)throw new Error('ambiguous PolyUS batch response');return new Map(quotes.map((q,i)=>[q.clientId,string(ids[i])]));
+    },
+    async cancelBatch(venue,orders){const entries=orders.map(o=>({orderId:o.venueOrderId!,marketId:o.contract.marketId}));if(venue==='kalshi'){const rows=array(object(await ke.batchCancel(entries)).orders).map(object);if(rows.some(r=>r.error)||entries.some(e=>!rows.some(r=>r.order_id===e.orderId)))throw new Error('incomplete Kalshi cancel response');}else{const ids=array(object(await pe.cancel(entries)).canceledOrderIds);if(entries.some(e=>!ids.includes(e.orderId)))throw new Error('incomplete PolyUS cancel acknowledgement');}},
+    decrease:(order,remaining)=>ke.decrease(order,remaining),
     async place(q:Quote){if(q.contract.venue==='kalshi')return string(object(await ke.create(q)).order_id);const ids=array(object(await pe.create([q])).createdOrderIds);if(ids.length!==1)throw new Error('ambiguous PolyUS order response');return string(ids[0]);},
     cancel(venue:Venue,id:string,market:string){return venue==='kalshi'?ke.cancel(id,market):pe.cancel([{orderId:id,marketId:market}]);},
     inspect:(venue,id)=>orderStatus(k,p,venue,id),accounts,

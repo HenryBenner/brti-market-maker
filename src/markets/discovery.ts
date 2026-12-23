@@ -18,7 +18,7 @@ export function selectMarkets(raw:readonly {venue:Venue;market:unknown}[],rules:
   for(const entry of raw){
     const m=object(entry.market),id=String(entry.venue==='kalshi'?m.ticker:m.slug);
     const ruleText=[m.rules_primary,m.rules_secondary,m.description,m.rules,m.rulesDisclaimer].filter(x=>typeof x==='string').join('\n');
-    const eligible=rules.filter(r=>r.venue===entry.venue&&r.windowSeconds===profile.timeframeSeconds&&id.startsWith(r.prefix)&&profile.kinds.includes(r.attestation.kind)&&ruleText.includes(r.ruleContains));
+    const eligible=rules.filter(r=>r.venue===entry.venue&&r.windowSeconds===profile.timeframeSeconds&&id.startsWith(r.prefix)&&(profile.kinds.includes(r.attestation.kind)||profile.referenceKinds?.includes(r.attestation.kind))&&ruleText.includes(r.ruleContains));
     if(!eligible.length)continue;
     for(const r of eligible){
       try{const c=entry.venue==='kalshi'?kalshiContract(m,r.attestation,r.windowSeconds):polyContract(m,r.attestation);

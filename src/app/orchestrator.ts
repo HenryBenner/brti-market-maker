@@ -16,7 +16,7 @@ import {PolyPrivateStream} from "../venues/polymarket-us/private-stream.js";
 import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {object,decimal,string} from "../venues/common.js";
 import {openBrti,openSpotStreams,OracleState,type BrtiTick,type SpotTick} from "../pricing/brti-oracle-feed.js";
-import {openAggressorStreams,type SpotTrade} from "../pricing/aggressor-flow.js";
+import {aggressorSources,openAggressorStreams,type SpotTrade} from "../pricing/aggressor-flow.js";
 import {digitalFair} from "../pricing/twap-digital-model.js";
 import {ToxicityGuard,FlowZScore} from "../risk/toxicity-guard.js";
 import {CapitalAllocator} from "../risk/capital-allocator.js";
@@ -54,7 +54,7 @@ export function loadManifest(path:string):CanonicalContract[]{
 }
 /** Recorder has no execution transport. Public market and index data only are written. */
 async function record(soak:boolean){
-  const tickers=list("KALSHI_MARKET_TICKERS"),slugs=list("POLYMARKET_MARKET_SLUGS");
+  const tickers=list("KALSHI_MARKET_TICKERS"),slugs=list("POLYMARKET_MARKET_SLUGS"),profile=getProfile(process.env.PROFILE??"15m-canary"),asset=profile.assets?.[0]??"BTC",sources=aggressorSources();
   const kAuth=KalshiAuth.fromEnv(),poly=new PolyClient(process.env.POLYMARKET_KEY_ID??"",process.env.POLYMARKET_SECRET_KEY??"");
   const brtiAuth=process.env.BRTI_KEY_ID?new KalshiAuth(process.env.BRTI_KEY_ID,process.env.BRTI_PRIVATE_KEY_PEM||process.env.BRTI_ED25519_SEED||""):kAuth;
   const env=process.env.KALSHI_ENV==="production"?KALSHI_PROD:KALSHI_DEMO;
@@ -93,14 +93,14 @@ async function record(soak:boolean){
     },disconnect));
     privateStream=new PolyPrivateStream(poly,()=>{if(check())bump("poly-private",Date.now());},disconnect);sockets.push(privateStream.connect());
     sockets.push(openBrti(brtiAuth,(tick,raw)=>{if(!check())return;bump("brti-"+tick.hz,tick.receivedMs);write({kind:"brti",atMs:tick.receivedMs,tick},raw);},disconnect));
-    sockets.push(...openSpotStreams((tick,raw)=>{if(!check())return;bump(tick.source,tick.atMs);write({kind:"spot",atMs:tick.atMs,tick},raw);},disconnect));
-    sockets.push(...openAggressorStreams((trade,raw)=>{if(!check())return;bump(trade.source+"-aggressor",trade.atMs);write({kind:"spotTrade",atMs:trade.atMs,trade},raw);},disconnect));
+    sockets.push(...openSpotStreams((tick,raw)=>{if(!check())return;bump(tick.source,tick.atMs);write({kind:"spot",atMs:tick.atMs,tick},raw);},disconnect,asset));
+    sockets.push(...openAggressorStreams((trade,raw)=>{if(!check())return;bump(trade.source+"-aggressor",trade.atMs);write({kind:"spotTrade",atMs:trade.atMs,trade},raw);},disconnect,asset,sources));
   }
   let resolve!:()=>void;const done=new Promise<void>(r=>{resolve=r;});
   function stop(reason:string){
     if(stopping)return;const privateReady=privateStream?.ready??false;stopping=true;generation++;clearTimeout(reconnectTimer);clearTimeout(deadline);clearInterval(heartbeat);privateStream?.close();for(const ws of sockets)ws.close();
     void writeQueue.then(()=>{
-      const required=["kalshi","polymarket-us","brti-1","brti-5","coinbase","kraken","binance","coinbase-aggressor","binance-aggressor"];
+      const required=["kalshi","polymarket-us","brti-1","brti-5","coinbase","kraken",...sources.map(s=>s+"-aggressor")];
       const duration=Date.now()-started;
       const fresh=required.every(k=>Date.now()-(last.get(k)??0)<60_000);
       const report={reason,started,durationMs:duration,failures,counts:Object.fromEntries(counts),privateReady,passed:soak&&reason==="soak duration ended"&&duration>=48*3600_000&&failures===0&&fresh&&privateReady&&required.every(k=>(counts.get(k)??0)>0)};
@@ -111,14 +111,14 @@ async function record(soak:boolean){
   connect();log("Read-only recorder started",{path,kalshiEnvironment:process.env.KALSHI_ENV??"demo",tickers:tickers.length,slugs:slugs.length});
   heartbeat=setInterval(()=>{
     log("Recorder health",{counts:Object.fromEntries(counts),pending,failures,privateReady:privateStream?.ready??false});
-    if(!reconnectTimer&&Date.now()-started>30_000&&["brti-5","coinbase","kraken","binance"].some(k=>Date.now()-(last.get(k)??0)>15_000))reconnect("stale price stream",generation);
+    if(!reconnectTimer&&Date.now()-started>30_000&&["brti-5","coinbase","kraken"].some(k=>Date.now()-(last.get(k)??0)>15_000))reconnect("stale price stream",generation);
   },15_000);
   if(soak){const hours=Number(process.env.SOAK_HOURS??48);if(!Number.isFinite(hours)||hours<=0||hours>168){stop("invalid SOAK_HOURS");}else deadline=setTimeout(()=>stop("soak duration ended"),hours*3600_000);}
   await done;
 }
 export class PaperEngine{
   readonly sim=new MicrostructureReplay();
-  private readonly oracle=new OracleState();private readonly flow=new FlowZScore();private readonly tradeFlow=new Map([['coinbase',new FlowZScore()],['binance',new FlowZScore()]]);private actualFlow=false;
+  private readonly oracle=new OracleState();private readonly flow=new FlowZScore();private readonly tradeFlow=new Map([['coinbase',new FlowZScore()],['kraken',new FlowZScore()],['binance',new FlowZScore()]]);private actualFlow=false;
   private readonly books=new Map<string,BookSnapshot>();private readonly quotes=new Map<string,Quote>();
   private readonly net=new Map<string,QtyInt>();private readonly venueNet=new Map<string,QtyInt>();
   private readonly registry:OrderRegistry;
@@ -135,15 +135,15 @@ export class PaperEngine{
     this.guard=new ToxicityGuard([target],{gammaPauseSeconds:profile.gammaPauseSeconds,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10_000});
   }
   async step(e:CaptureEvent){
-    const now=e.atMs;
+    const now=e.atMs;this.sim.advance(now);
     if(e.kind==="disconnect"){this.guard.halt(e.reason);await Promise.resolve();return;}
     if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);if(e.tick.hz===5)this.guard.touch("brti",now);}
     if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.guard.touch(e.tick.source,now);}
     let latestZ=0;
     if(e.kind==='spotTrade'){this.actualFlow=true;latestZ=this.tradeFlow.get(e.trade.source)!.update(now,e.trade.signedFlow);}
-    if(e.kind==="spot"&&e.tick.source!=="kraken"){if(!this.actualFlow)latestZ=this.flow.update(now,e.tick.signedFlow);else latestZ=this.tradeFlow.get(e.tick.source)!.update(now,0);}
+    if(e.kind==="spot"){if(!this.actualFlow)latestZ=this.flow.update(now,e.tick.signedFlow);else latestZ=this.tradeFlow.get(e.tick.source)!.update(now,0);}
     if(e.kind==="book"){this.books.set(marketKey(e.book.venue,e.book.marketId),e.book);this.guard.touch(e.book.venue,now);}
-    const required=["brti","coinbase","kraken","binance","kalshi","polymarket-us"];
+    const required=["brti","coinbase","kraken","kalshi","polymarket-us"];
     if(this.started)this.guard.watchdog(now,required);
     const byClose=new Map<number,CanonicalContract[]>();
     for(const c of this.contracts){if(c.windowEndMs<=now||c.windowStartMs>now)continue;const g=byClose.get(c.windowEndMs)??[];g.push(c);byClose.set(c.windowEndMs,g);}
@@ -152,15 +152,14 @@ export class PaperEngine{
       const s=this.oracle.snapshot(now,end),tau=(end-now)/1000;
       const input={...s,tau,df:this.profile.quantileDf};
       if(cs[0].kind==="UP_DOWN"){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
-      else for(const [id,f] of structuralSurface(cs,input))fair.set(id,f);
+      else for(const [id,f] of structuralSurface(cs,input,this.books,now,this.profile.maxFeedAgeMs))fair.set(id,f);
     }catch{if(this.started)this.guard.halt("pricing feed or window invalid");}}
     if(fair.size){this.started=true;this.fair=fair;}
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;this.guard.inspect(now,f.probability,(c.windowEndMs-now)/1000,latestZ,e.kind==="spot"&&e.tick.depleted,c.id);}
     if(polyMaintenance(now))this.guard.halt("PolyUS maintenance");
     await Promise.resolve();
     // Market events advance the historical matching engine. Oracle updates do not manufacture trades.
-    if(e.kind!=="book"&&e.kind!=="trade")return;
-    this.sim.step(e);
+    if(e.kind==="book"||e.kind==="trade")this.sim.step(e);
     for(;this.fillCount<this.sim.fills.length;this.fillCount++){
       const f=this.sim.fills[this.fillCount],q=this.quotes.get(f.id);if(!q)throw new Error("unknown simulated order");
       const fairInt=price(Math.round((this.fair.get(q.contract.id)?.probability??q.price/10000)*10000));
@@ -178,11 +177,11 @@ export class PaperEngine{
     }
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;const p=price(Math.round(f.probability*10000));this.ledger.mark(c.venue,c.marketId,p,now,"mark:"+marketKey(c.venue,c.marketId)+":"+now);this.ledger.markout(c.venue,c.marketId,p,now);}
     if(this.ledger.circuitBreaker(Math.max(0,now-3600_000)).length)this.guard.halt("accounting circuit breaker");
-    const wanted=this.strategy.quote({now,profile:this.profile,contracts:this.contracts,books:this.books,fair,netYes:this.net,venueYes:this.venueNet,freeRatio:new Map([["kalshi",this.capital.freeRatio("kalshi")],["polymarket-us",this.capital.freeRatio("polymarket-us")]]),halted:this.guard.isHalted});
+    const wanted=this.strategy.quote({now,profile:this.profile,contracts:this.contracts,books:this.books,fair,netYes:this.net,venueYes:this.venueNet,freeRatio:new Map([["kalshi",this.capital.freeRatio("kalshi")],["polymarket-us",this.capital.freeRatio("polymarket-us")]]),halted:this.guard.isHalted}).filter(q=>!this.guard.blockedSide(q.side,now));
     const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+":"+q.side;
     for(const q of this.quotes.values()){
       const w=wanted.find(x=>slot(x)===slot(q));
-      if(!w||w.price!==q.price){this.sim.cancel(q.clientId);const o=this.registry.get(q.clientId);if(o&&o.status!=="CANCEL_PENDING")this.registry.transition(q.clientId,"CANCEL_PENDING",now);}
+      if(!w||w.price!==q.price||w.qty!==this.sim.open.find(o=>o.id===q.clientId)?.remaining){this.sim.cancel(q.clientId);const o=this.registry.get(q.clientId);if(o&&o.status!=="CANCEL_PENDING")this.registry.transition(q.clientId,"CANCEL_PENDING",now);}
     }
     for(const q of wanted){
       if([...this.quotes.values()].some(x=>slot(x)===slot(q)))continue;
@@ -194,7 +193,7 @@ export class PaperEngine{
   report(){return {mode:"paper",quotes:this.quoteCount,fills:this.fillCount,openOrders:this.sim.open.length,halted:this.guard.isHalted,pnlMicros:this.ledger.summary(),netPositions:Object.fromEntries(this.net)};}
 }
 async function replay(path:string,manifest:string){
-  const profile=getProfile(process.env.PROFILE??"15m-canary"),contracts=loadManifest(manifest).filter(c=>profile.kinds.includes(c.kind));
+  const profile=getProfile(process.env.PROFILE??"15m-canary"),contracts=loadManifest(manifest).filter(c=>profile.kinds.includes(c.kind)||profile.referenceKinds?.includes(c.kind));
   if(profile.kinds.includes("UP_DOWN")&&!matchContracts(contracts).length)throw new Error("no exact cross-venue match");
   const ledger=new Ledger(join(DATA,"paper-"+Date.now()+".db"));
   try{const paper=new PaperEngine(profile,contracts,ledger);let count=0,previous=0;
@@ -212,4 +211,3 @@ async function main(){
   console.log("BRTI market maker\nCommands: doctor, scan (read-only), paper (streaming), record, soak, replay <capture.jsonl> <manifest.json>, match <manifest.json>, live (explicit opt-in)\nLive execution is disabled by default.");
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)void main().catch(e=>{console.error(e instanceof Error?e.message:"runtime error");process.exitCode=1;});
-

@@ -25,6 +25,7 @@ export class OrderRegistry{
     if(now<o.updatedMs||!valid[o.status].includes(status))throw new Error("invalid order transition "+o.status+" -> "+status);
     this.save({...o,status,updatedMs:now,remaining:status==="FILLED"?qty(0):o.remaining});
   }
+  reduce(id:string,remaining:OrderState["remaining"],now:number){const o=this.orders.get(id);if(!o||terminal.has(o.status)||remaining<0||remaining===0&&o.filled===0||remaining>=o.remaining)throw new Error("invalid authoritative reduction");this.save({...o,qty:qty(o.filled+remaining),remaining,updatedMs:Math.max(now,o.updatedMs)});}
   applyFill(f:FillEvent):boolean{
     const key=f.venue+":"+f.fillId;if(this.seenFills.has(key))return false;
     const id=this.byVenue.get(f.venue+":"+f.orderId);const o=id?this.orders.get(id):undefined;
@@ -35,4 +36,3 @@ export class OrderRegistry{
   }
   netOpen(venue:Venue,marketId:string){return qty(this.active.filter(o=>o.contract.venue===venue&&o.contract.marketId===marketId).reduce((sum,o)=>sum+(o.side==="BID"?o.remaining:-o.remaining),0));}
 }
-

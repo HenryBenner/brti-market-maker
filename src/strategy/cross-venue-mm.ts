@@ -1,7 +1,7 @@
 import {randomUUID} from "node:crypto";
 import {price,qty,snap} from "../core/fixed-point.js";
 import {assertNonCrossing,type Quote,type Side,type CanonicalContract} from "../core/types.js";
-import {quoteCenters} from "../risk/inventory-skew.js";
+import {binaryVariance,quoteCenters} from "../risk/inventory-skew.js";
 import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js";
 export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
@@ -11,15 +11,19 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   const tau=(c.windowEndMs-ctx.now)/1000;
   if(tau<=ctx.profile.gammaPauseSeconds&&fair.probability>.2&&fair.probability<.8)return [];
   const net=ctx.netYes.get(c.id)??qty(0),localNet=ctx.venueYes.get(market)??qty(0);
-  const centers=quoteCenters(fair.probability,net,ctx.profile.clipMin,ctx.profile.inventoryGamma,fair.varianceSeconds,ctx.profile.minHalfSpreadInt,ctx.freeRatio.get(c.venue)??0,localNet);
+  const centers=quoteCenters(fair.probability,net,ctx.profile.clipMin,ctx.profile.inventoryGamma,fair.varianceSeconds,ctx.profile.minHalfSpreadInt,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
   const results:Quote[]=[];
   for(const side of ["BID","ASK"] as const){
     if((side==="BID"&&book.asks.length===0)||(side==="ASK"&&book.bids.length===0))continue;
     const raw=side==="BID"?Math.min(centers.bid,book.asks[0].price-1):Math.max(centers.ask,book.bids[0].price+1);
     if(raw<=0||raw>=10_000)continue;
     try{
-      const p=snap(price(raw),c.ticks,side);if(c.venue==="polymarket-us"&&(p<100||p>9900))continue;
-      const clip=qty(Math.floor(ctx.profile.clipMin/c.minimumQty)*c.minimumQty);
+      const p=snap(price(raw),c.ticks,side);
+      const free=Math.max(0,Math.min(1,ctx.freeRatio.get(c.venue)??0)),variance=binaryVariance(fair.probability,fair.varianceSeconds,ctx.profile.offloadHorizonSeconds);
+      const direction=side==="BID"?1:-1,riskIncreasing=direction*net>0;
+      const scale=Math.max(0,Math.min(1,free*2*(1-4*variance)*(riskIncreasing?1/(1+Math.abs(net)/ctx.profile.clipMin):1)));
+      const target=ctx.profile.clipMin+(ctx.profile.clipMax-ctx.profile.clipMin)*scale;
+      const clip=qty(Math.floor(target/c.minimumQty)*c.minimumQty);
       if(clip<c.minimumQty||clip>ctx.profile.clipMax)continue;
       results.push({contract:c,side,price:p,qty:clip,clientId:randomUUID()});
     }catch{continue;}
@@ -36,4 +40,3 @@ export class CrossVenueMM implements IQuotingStrategy{
     assertNonCrossing(result);return result;
   }
 }
-

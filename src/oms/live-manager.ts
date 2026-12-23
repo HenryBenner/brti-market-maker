@@ -8,6 +8,10 @@ import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
 
 export interface LiveTransport {
   place(q:Quote):Promise<string>;
+  placeBatch?(venue:Venue,quotes:readonly Quote[]):Promise<ReadonlyMap<string,string>>;
+  cancelBatch?(venue:Venue,orders:readonly OrderState[]):Promise<unknown>;
+  deferCancelConfirmation?:boolean;
+  decrease?(order:OrderState,remaining:QtyInt):Promise<unknown>;
   cancel(venue:Venue,id:string,market:string):Promise<unknown>;
   inspect(venue:Venue,id:string):Promise<OrderObservation>;
   emergency():Promise<unknown>;
@@ -24,6 +28,8 @@ export class LiveManager{
   private readonly fair=new Map<string,PriceInt>();
   private readonly bufferedFills=new Map<string,FillEvent[]>();private readonly ahead=new Map<string,{obs:OrderObservation;since:number}>();
   private readonly unknownObs=new Map<string,OrderObservation>();private readonly placing=new Set<Venue>();private readonly cancelling=new Map<string,Promise<unknown>>();
+  private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
+  private readonly sideEpoch:Record<Side,number>={BID:0,ASK:0};
   private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
   constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error){this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n);}
@@ -65,37 +71,64 @@ export class LiveManager{
       if(obs.filled<o.filled)return; // earlier snapshot received after execution
       if(obs.filled>o.filled){const earlier=this.ahead.get(k);if(!earlier||obs.filled>=earlier.obs.filled)this.ahead.set(k,{obs,since:earlier?.since??this.now()});return;}
       this.ahead.delete(k);
-      if(isTerminal(o))return;
-      if(obs.status==='FILLED'&&o.filled!==o.qty)throw new Error('filled order lacks executions');
+      if(isTerminal(o)){this.cancelSent.delete(o.clientId);this.reducing.delete(o.clientId);return;}
+      if(obs.status==='FILLED'&&o.filled!==o.qty){if(!this.reducing.has(o.clientId)||obs.remaining!==0||o.filled<=0||o.remaining<=0)throw new Error('filled order lacks executions');this.registry.reduce(o.clientId,qty(0),this.now());this.capital.reduce(o.clientId,notional(o.side==='BID'?o.price:complement(o.price),o.remaining));}
       const terminal=['FILLED','CANCELED','REJECTED','EXPIRED'].includes(obs.status);
-      if(!terminal&&obs.status!=='PENDING'&&obs.remaining!==o.remaining)throw new Error('unexpected venue size change');
-      if(terminal){this.registry.transition(o.clientId,obs.status,this.now());this.capital.release(o.clientId);return;}
+      if(!terminal&&obs.status!=='PENDING'&&obs.remaining!==o.remaining){
+        const reduction=this.reducing.get(o.clientId);if(!reduction||obs.remaining<=0||obs.remaining>reduction.target||obs.remaining>=o.remaining)throw new Error('unexpected venue size change');
+        this.registry.reduce(o.clientId,obs.remaining,this.now());this.capital.reduce(o.clientId,notional(o.side==='BID'?o.price:complement(o.price),qty(o.remaining-obs.remaining)));this.reducing.delete(o.clientId);
+      }
+      if(terminal){this.registry.transition(o.clientId,obs.status,this.now());this.capital.release(o.clientId);this.cancelSent.delete(o.clientId);this.reducing.delete(o.clientId);return;}
       if(o.status==='CANCEL_PENDING'||obs.status==='PENDING'||(o.status==='PARTIAL'&&obs.status==='RESTING'))return;
       this.registry.transition(o.clientId,obs.status,this.now());
     }catch(e){this.halt(e instanceof Error?e.message:'order reconciliation failed');}
   }
-  private async place(q:Quote){
-    if(this.halted||!this.armed||!this.capital.reserve(q))return;
-    try{this.registry.submit([q],this.now());}catch(e){this.capital.release(q.clientId);throw e;}
-    const venue=q.contract.venue;this.placing.add(venue);
+  private async placeMany(candidates:readonly Quote[],ready:(q?:Quote)=>boolean){
+    const quotes:Quote[]=[],epochs=new Map<string,number>();
+    if(this.halted||!this.armed)return;
+    for(const q of candidates){
+      if(!ready(q)||this.halted||!this.capital.reserve(q))continue;
+      try{this.registry.submit([q],this.now());}catch(e){this.capital.release(q.clientId);throw e;}
+      quotes.push(q);epochs.set(q.clientId,this.sideEpoch[q.side]);
+    }
+    if(!quotes.length)return;const venue=quotes[0].contract.venue;this.placing.add(venue);
     try{
-      const id=await this.transport.place(q);if(!id)throw new Error('missing accepted order ID');this.registry.acknowledge(q.clientId,id,this.now());
-      const k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
-      const obs=this.unknownObs.get(k);this.unknownObs.delete(k);if(obs)this.onOrder(obs);
+      const ids=this.transport.placeBatch&&quotes.length>1?await this.transport.placeBatch(venue,quotes):new Map([[quotes[0].clientId,await this.transport.place(quotes[0])]]);
+      if(ids.size!==quotes.length||new Set(ids.values()).size!==ids.size)throw new Error('ambiguous batch placement');
+      for(const q of quotes){const id=ids.get(q.clientId);if(!id)throw new Error('missing accepted order ID');this.registry.acknowledge(q.clientId,id,this.now());}
+      for(const q of quotes){const id=ids.get(q.clientId)!,k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
+        const obs=this.unknownObs.get(k);this.unknownObs.delete(k);if(obs)this.onOrder(obs);}
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))this.halt('unmatched exchange events during submission');
-      if(this.halted){const o=this.registry.get(q.clientId)!;if(!isTerminal(o))await this.cancel(o);}
+      await this.cancelMany(quotes.filter(q=>this.halted||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(q)).map(q=>this.registry.get(q.clientId)!));
     }catch{this.halt('ambiguous order placement: no automatic retry');}finally{this.placing.delete(venue);}
   }
-  private cancel(o:OrderState):Promise<unknown>{
-    const existing=this.cancelling.get(o.clientId);if(existing)return existing;
-    const current=this.registry.get(o.clientId);if(!current||isTerminal(current)||!current.venueOrderId)return Promise.resolve();
-    if(current.status!=='CANCEL_PENDING')this.registry.transition(current.clientId,'CANCEL_PENDING',this.now());
-    const task=(async()=>{try{await this.transport.cancel(current.contract.venue,current.venueOrderId!,current.contract.marketId);}catch{this.report('Cancel acknowledgement failed; checking authoritative state');}
-      try{this.onOrder(await this.transport.inspect(current.contract.venue,current.venueOrderId!));}catch{this.halt('unable to verify cancellation');}
-    })().finally(()=>this.cancelling.delete(o.clientId));this.cancelling.set(o.clientId,task);return task;
+  private async cancelMany(orders:readonly OrderState[]){
+    const groups=new Map<Venue,OrderState[]>(),waiting:Promise<unknown>[]=[];
+    for(const o of orders){
+      const existing=this.cancelling.get(o.clientId);if(existing){waiting.push(existing);continue;}
+      const c=this.registry.get(o.clientId);if(!c||isTerminal(c)||!c.venueOrderId||this.cancelSent.has(c.clientId))continue;
+      if(c.status!=='CANCEL_PENDING')this.registry.transition(c.clientId,'CANCEL_PENDING',this.now());
+      const xs=groups.get(c.contract.venue)??[];xs.push(c);groups.set(c.contract.venue,xs);
+    }
+    for(const [venue,xs] of groups)for(let i=0;i<xs.length;i+=this.transport.cancelBatch?20:1){
+      const chunk=xs.slice(i,i+(this.transport.cancelBatch?20:1));
+      const task=(async()=>{
+        let acknowledged=false;
+        try{if(this.transport.cancelBatch&&chunk.length>1)await this.transport.cancelBatch(venue,chunk);else await this.transport.cancel(venue,chunk[0].venueOrderId!,chunk[0].contract.marketId);acknowledged=true;}catch{this.report('Cancel acknowledgement failed; checking authoritative state');}
+        for(const o of chunk)if(this.registry.get(o.clientId)?.status==='CANCEL_PENDING')this.cancelSent.set(o.clientId,this.now());
+        if(!acknowledged||!this.transport.deferCancelConfirmation)await Promise.all(chunk.map(async o=>{try{if(!isTerminal(this.registry.get(o.clientId)!))this.onOrder(await this.transport.inspect(venue,o.venueOrderId!));}catch{this.halt('unable to verify cancellation');}}));
+      })().finally(()=>{for(const o of chunk)this.cancelling.delete(o.clientId);});
+      for(const o of chunk)this.cancelling.set(o.clientId,task);waiting.push(task);
+    }
+    await Promise.allSettled(waiting);
   }
-  async cancelAll(reason='quote pause'){this.report(reason);await Promise.allSettled(this.registry.active.map(o=>this.cancel(o)));}
-  async cancelSide(side:Side,reason='toxic flow'){await Promise.allSettled(this.registry.active.filter(o=>o.side===side).map(o=>this.cancel(o)));this.report(reason);}
+  async cancelAll(reason='quote pause'){this.sideEpoch.BID++;this.sideEpoch.ASK++;this.report(reason);await this.cancelMany(this.registry.active);}
+  async cancelSide(side:Side,reason='toxic flow'){this.sideEpoch[side]++;await this.cancelMany(this.registry.active.filter(o=>o.side===side));this.report(reason);}
+  private async decrease(o:OrderState,target:QtyInt){
+    if(!this.transport.decrease||this.reducing.has(o.clientId))return;
+    this.reducing.set(o.clientId,{target,since:this.now()});
+    try{await this.transport.decrease(o,target);}catch{this.halt('ambiguous order reduction: no automatic retry');}
+  }
   halt(reason:string){
     if(this.failure)return;this.failure=reason;this.ledger.record('halt:'+this.now(),'halt',this.now(),{reason});this.report('HALTED: '+reason);
     this.cancellation=Promise.allSettled([this.cancelAll('emergency cancellation'),this.transport.emergency()]).then(results=>{if(results.some(r=>r.status==='rejected'))this.report('Emergency cancellation unconfirmed; check exchange manually');});
@@ -105,14 +138,34 @@ export class LiveManager{
     if(this.busy)return;this.busy=true;
     try{
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
-      for(const o of this.registry.active){const w=bySlot.get(slot(o));if(!w||w.price!==o.price||w.qty!==o.remaining||this.halted||!ready())await this.cancel(o);}
-      for(const q of wanted){if(this.halted||!ready()||this.now()>=q.contract.windowEndMs-15000)break;if(!ready(q)||this.registry.active.some(o=>slot(o)===slot(q)))continue;await this.place(q);}
+      const cancel:OrderState[]=[],reductions:Promise<unknown>[]=[];
+      for(const o of this.registry.active){const w=bySlot.get(slot(o));
+        if(!w||w.price!==o.price||this.halted||!ready()||!ready(w))cancel.push(o);
+        else if(w.qty!==o.remaining){
+          if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status)&&w.qty<o.remaining)reductions.push(this.decrease(o,w.qty));
+          else if(!this.reducing.has(o.clientId))cancel.push(o);
+        }
+      }
+      if(cancel.length||reductions.length)await Promise.all([this.cancelMany(cancel),...reductions]);
+      // A pending cancellation occupies its slot and may still fill. Never cross it.
+      await Promise.all((['kalshi','polymarket-us'] as const).map(async venue=>{
+        const eligible=wanted.filter(q=>q.contract.venue===venue);
+        const size=this.transport.placeBatch?4:1;
+        for(let i=0;i<eligible.length;i+=size){
+          if(this.halted||!ready())break;
+          const active=this.registry.active;
+          const chunk=eligible.slice(i,i+size).filter(q=>this.now()<q.contract.windowEndMs-15000&&ready(q)&&!active.some(o=>slot(o)===slot(q)||(o.contract.venue===q.contract.venue&&o.contract.marketId===q.contract.marketId&&o.side!==q.side&&(q.side==='BID'?q.price>=o.price:q.price<=o.price))));
+          await this.placeMany(chunk,ready);
+        }
+      }));
     }catch(e){this.halt(e instanceof Error?e.message:'quote invariant failed');}finally{this.busy=false;}
   }
   async reconcile(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>){
     if(!this.armed)return;
     try{
-      for(const o of this.registry.active){if(o.venueOrderId&&(o.status==='PENDING'||o.status==='CANCEL_PENDING'||this.ahead.has(this.key(o.contract.venue,o.venueOrderId))))this.onOrder(await this.transport.inspect(o.contract.venue,o.venueOrderId));}
+      await Promise.all(this.registry.active.filter(o=>o.venueOrderId&&(o.status==='PENDING'||o.status==='CANCEL_PENDING'||this.reducing.has(o.clientId)||this.ahead.has(this.key(o.contract.venue,o.venueOrderId)))).map(async o=>this.onOrder(await this.transport.inspect(o.contract.venue,o.venueOrderId!))));
+      if(this.registry.active.some(o=>o.status==='CANCEL_PENDING'&&this.cancelSent.has(o.clientId)&&this.now()-this.cancelSent.get(o.clientId)!>7000))throw new Error('cancellation still unconfirmed');
+      if([...this.reducing.values()].some(x=>this.now()-x.since>7000))throw new Error('reduction still unconfirmed');
       if([...this.ahead.values()].some(a=>this.now()-a.since>3000))throw new Error('missing private fills');
       const before=this.registry.all.reduce((n,o)=>n+o.filled,0),accounts=await this.transport.accounts(),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
       for(const a of accounts){

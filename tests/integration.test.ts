@@ -26,10 +26,9 @@ test("paper runner warms up and generates paired quotes only with fresh feeds",a
    const now=i*1000,spot=100+Math.sin(i)*.03;
    await paper.step({kind:"brti",atMs:now,tick:{atMs:now,receivedMs:now,value:spot,hz:1}});
    await paper.step({kind:"brti",atMs:now,tick:{atMs:now,receivedMs:now,value:spot,hz:5}});
-   for(const source of ["coinbase","kraken","binance"] as const)await paper.step({kind:"spot",atMs:now,tick:{source,atMs:now,bid:99.99,ask:100.01,bidQty:1,askQty:1,signedFlow:0,depleted:false}});
+   for(const source of ["coinbase","kraken"] as const)await paper.step({kind:"spot",atMs:now,tick:{source,atMs:now,bid:99.99,ask:100.01,bidQty:1,askQty:1,signedFlow:0,depleted:false}});
    for(const c of [k,p])await paper.step({kind:"book",atMs:now,book:{venue:c.venue,marketId:c.marketId,atMs:now,bids:[{price:price(4700),qty:qty(100)}],asks:[{price:price(5300),qty:qty(100)}]}});
  }
  assert(paper.report().quotes>0);assert.equal(paper.report().fills,0);
  await paper.step({kind:"disconnect",atMs:26000,reason:"test disconnect"});assert.equal(paper.report().halted,true);l.close();
 });
-
