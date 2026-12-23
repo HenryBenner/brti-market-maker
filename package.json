@@ -1,0 +1,18 @@
+{
+  "name": "brti-market-maker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.16.0" },
+  "scripts": {
+    "build": "tsc",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "check": "npm run build && npm test",
+    "start": "node --env-file-if-exists=.env dist/app/orchestrator.js",
+    "record": "node --env-file-if-exists=.env dist/app/orchestrator.js record",
+    "replay": "node --env-file-if-exists=.env dist/app/orchestrator.js replay",
+    "soak": "node --env-file-if-exists=.env dist/app/orchestrator.js soak"
+  },
+  "dependencies": { "polymarket-us": "2.1.0" },
+  "devDependencies": { "@types/node": "22.16.5", "tsx": "4.20.3", "typescript": "5.8.3" }
+}

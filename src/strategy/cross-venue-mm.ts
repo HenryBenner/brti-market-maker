@@ -1,0 +1,39 @@
+import {randomUUID} from "node:crypto";
+import {price,qty,snap} from "../core/fixed-point.js";
+import {assertNonCrossing,type Quote,type Side,type CanonicalContract} from "../core/types.js";
+import {quoteCenters} from "../risk/inventory-skew.js";
+import {polyMaintenance} from "../venues/polymarket-us/executor.js";
+import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js";
+export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
+  const market=marketKey(c.venue,c.marketId),book=ctx.books.get(market),fair=ctx.fair.get(c.id);
+  if(!book||!fair||!c.active||ctx.now-book.atMs>ctx.profile.maxFeedAgeMs||ctx.now>=c.windowEndMs-ctx.profile.cutoffSeconds*1000||ctx.now<c.windowStartMs||ctx.halted)return [];
+  if(c.venue==="polymarket-us"&&polyMaintenance(ctx.now))return [];
+  const tau=(c.windowEndMs-ctx.now)/1000;
+  if(tau<=ctx.profile.gammaPauseSeconds&&fair.probability>.2&&fair.probability<.8)return [];
+  const net=ctx.netYes.get(c.id)??qty(0),localNet=ctx.venueYes.get(market)??qty(0);
+  const centers=quoteCenters(fair.probability,net,ctx.profile.clipMin,ctx.profile.inventoryGamma,fair.varianceSeconds,ctx.profile.minHalfSpreadInt,ctx.freeRatio.get(c.venue)??0,localNet);
+  const results:Quote[]=[];
+  for(const side of ["BID","ASK"] as const){
+    if((side==="BID"&&book.asks.length===0)||(side==="ASK"&&book.bids.length===0))continue;
+    const raw=side==="BID"?Math.min(centers.bid,book.asks[0].price-1):Math.max(centers.ask,book.bids[0].price+1);
+    if(raw<=0||raw>=10_000)continue;
+    try{
+      const p=snap(price(raw),c.ticks,side);if(c.venue==="polymarket-us"&&(p<100||p>9900))continue;
+      const clip=qty(Math.floor(ctx.profile.clipMin/c.minimumQty)*c.minimumQty);
+      if(clip<c.minimumQty||clip>ctx.profile.clipMax)continue;
+      results.push({contract:c,side,price:p,qty:clip,clientId:randomUUID()});
+    }catch{continue;}
+  }
+  assertNonCrossing(results);return results;
+}
+export class CrossVenueMM implements IQuotingStrategy{
+  readonly name="cross-venue-mm";
+  quote(ctx:QuoteContext):Quote[]{
+    const eligible=ctx.contracts.filter(c=>c.kind==="UP_DOWN");
+    const pairs=new Map<string,Set<string>>();
+    for(const c of eligible){const v=pairs.get(c.id)??new Set();v.add(c.venue);pairs.set(c.id,v);}
+    const result=eligible.filter(c=>pairs.get(c.id)?.size===2).flatMap(c=>quoteContract(c,ctx));
+    assertNonCrossing(result);return result;
+  }
+}
+
