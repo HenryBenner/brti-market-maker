@@ -23,7 +23,7 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
       const direction=side==="BID"?1:-1,riskIncreasing=direction*net>0;
       const scale=Math.max(0,Math.min(1,free*2*(1-4*variance)*(riskIncreasing?1/(1+Math.abs(net)/ctx.profile.clipMin):1)));
       const target=ctx.profile.clipMin+(ctx.profile.clipMax-ctx.profile.clipMin)*scale;
-      const clip=qty(Math.floor(target/c.minimumQty)*c.minimumQty);
+      const clip=qty(Math.max(Math.ceil(ctx.profile.clipMin/c.minimumQty),Math.floor(target/c.minimumQty))*c.minimumQty);
       if(clip<c.minimumQty||clip>ctx.profile.clipMax)continue;
       results.push({contract:c,side,price:p,qty:clip,clientId:randomUUID()});
     }catch{continue;}

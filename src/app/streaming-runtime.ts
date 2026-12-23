@@ -114,7 +114,7 @@ export async function runStreaming(live:boolean){
   const tick=setInterval(()=>{
     if(stopping||inTick)return;inTick=true;
     try{
-      const now=Date.now();paper?.step({kind:'clock',atMs:now});
+      const now=Date.now();paper?.step({kind:'clock',atMs:now});ledger.markoutSettled(now);
       const ratios=new Map<Venue,number>([['kalshi',m.capital.freeRatio('kalshi')],['polymarket-us',m.capital.freeRatio('polymarket-us')]]);
       const plan=planner.quotes(now,contracts,m.net,m.venueNet,ratios,!canQuote());
       for(const c of contracts){const f=plan.fair.get(c.id);if(f)m.setFair(c.venue,c.marketId,price(Math.round(f.probability*10000)),now);}

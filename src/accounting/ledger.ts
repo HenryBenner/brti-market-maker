@@ -16,6 +16,7 @@ export class Ledger{
       CREATE TABLE IF NOT EXISTS fills(id TEXT PRIMARY KEY,at_ms INTEGER NOT NULL,venue TEXT NOT NULL,market TEXT NOT NULL,side TEXT NOT NULL,qty INTEGER NOT NULL,price INTEGER NOT NULL,fair INTEGER NOT NULL,volume TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS fills_market_time ON fills(venue,market,at_ms);
       CREATE TABLE IF NOT EXISTS pnl(id TEXT PRIMARY KEY,at_ms INTEGER NOT NULL,bucket TEXT NOT NULL,amount TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS settled_marks(venue TEXT NOT NULL,market TEXT NOT NULL,fair INTEGER NOT NULL,settled_at INTEGER NOT NULL,PRIMARY KEY(venue,market));
       CREATE TABLE IF NOT EXISTS inventory(venue TEXT NOT NULL,market TEXT NOT NULL,net INTEGER NOT NULL,mark INTEGER NOT NULL,PRIMARY KEY(venue,market));
     `);
   }
@@ -51,7 +52,8 @@ export class Ledger{
       if(now-f.at_ms>=delay)this.addPnl(f.id+":"+bucket,now,bucket,(f.side==="BID"?1n:-1n)*BigInt(fair-f.fair)*BigInt(f.qty));
     }
   }
-  settle(venue:Venue,market:string,yes:boolean,now:number){this.transaction(()=>{const id=venue+":"+market+":settlement";if(!this.record(id,"settlement",now,{yes}))return;this.mark(venue,market,price(yes?10000:0),now,id+":mark");this.markout(venue,market,price(yes?10000:0),now);this.db.prepare("DELETE FROM inventory WHERE venue=? AND market=?").run(venue,market);});}
+  markoutSettled(now:number){const marks=this.db.prepare("SELECT * FROM settled_marks WHERE settled_at<=? AND EXISTS (SELECT 1 FROM fills f WHERE f.venue=settled_marks.venue AND f.market=settled_marks.market AND (NOT EXISTS (SELECT 1 FROM pnl WHERE id=f.id||':markout_5s') OR NOT EXISTS (SELECT 1 FROM pnl WHERE id=f.id||':markout_30s')))").all(now) as unknown as {venue:Venue;market:string;fair:number}[];for(const m of marks)this.markout(m.venue,m.market,price(m.fair),now);}
+  settle(venue:Venue,market:string,yes:boolean,now:number){this.transaction(()=>{const id=venue+":"+market+":settlement";if(!this.record(id,"settlement",now,{yes}))return;this.mark(venue,market,price(yes?10000:0),now,id+":mark");this.markout(venue,market,price(yes?10000:0),now);this.db.prepare("INSERT OR IGNORE INTO settled_marks VALUES(?,?,?,?)").run(venue,market,yes?10000:0,now);this.db.prepare("DELETE FROM inventory WHERE venue=? AND market=?").run(venue,market);});}
   funding(id:string,venue:Venue,amount:MoneyInt,now:number){this.record(id,"funding",now,{venue,amount});}
   reconcile(id:string,actualEquityChangeNetFunding:MoneyInt,since:number,now:number){const s=this.summary(since);const expected=s.spread_pnl+s.inventory_pnl+s.fees_pnl;const delta=actualEquityChangeNetFunding-expected;this.addPnl(id,now,"unexplained_pnl",delta);return delta;}
   summary(since=0){

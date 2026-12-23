@@ -95,3 +95,7 @@ test('clip scales, volatility buffer configurable, subpenny PolyUS prices respec
  assert(quoteContract(c,ctx).every(q=>q.qty>ctx.profile.clipMin&&q.qty<=ctx.profile.clipMax));
  assert(quoteCenters(.5,qty(0),qty(500),.5,30,100,1,qty(0),500,50).bid<quoteCenters(.5,qty(0),qty(500),.5,30,100,1,qty(0),100,0).bid);
 });
+
+test('post-settlement markout completes at its due horizon using the fixed terminal mark',()=>{
+ const l=new Ledger(':memory:');l.recordFill({venue:'kalshi',marketId:'m',orderId:'o',fillId:'settled',side:'BID',price:price(5000),qty:qty(100),fee:0n,atMs:1000},price(5000));l.settle('kalshi','m',false,17000);l.markoutSettled(31000);l.markoutSettled(40000);assert.equal(l.summary().markout_30s,-500000n);l.close();
+});
