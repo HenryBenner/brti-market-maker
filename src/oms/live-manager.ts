@@ -1,5 +1,5 @@
 import {complement,notional,price,qty,type PriceInt,type QtyInt} from '../core/fixed-point.js';
-import {assertNonCrossing,type CanonicalContract,type FillEvent,type OrderState,type Quote,type Side,type Venue} from '../core/types.js';
+import {assertNonCrossing,type BookSnapshot,type CanonicalContract,type FillEvent,type OrderState,type Quote,type Side,type Venue} from '../core/types.js';
 import type {Ledger} from '../accounting/ledger.js';
 import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
@@ -25,7 +25,7 @@ export class LiveManager{
   readonly net=new Map<string,QtyInt>();readonly venueNet=new Map<string,QtyInt>();
   private readonly known=new Map<string,CanonicalContract>();
   private readonly committed=new Map<string,bigint>();
-  private readonly fair=new Map<string,PriceInt>();
+  private readonly fair=new Map<string,{value:PriceInt;atMs:number}>();private readonly books=new Map<string,BookSnapshot>();
   private readonly bufferedFills=new Map<string,FillEvent[]>();private readonly ahead=new Map<string,{obs:OrderObservation;since:number}>();
   private readonly unknownObs=new Map<string,OrderObservation>();private readonly placing=new Set<Venue>();private readonly cancelling=new Map<string,Promise<unknown>>();
   private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
@@ -38,7 +38,9 @@ export class LiveManager{
   get submitting(){return this.busy||this.placing.size>0;}
   get contracts(){return [...this.known.values()];}
   track(contracts:readonly CanonicalContract[]){for(const c of contracts){const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&prior.id!==c.id){this.halt('contract identity changed');return;}this.known.set(k,c);}}
-  setFair(venue:Venue,market:string,v:PriceInt,now:number){const k=marketKey(venue,market);this.fair.set(k,v);this.ledger.mark(venue,market,v,now,'live-mark:'+k+':'+now);this.ledger.markout(venue,market,v,now);}
+  setBook(book:BookSnapshot){this.books.set(marketKey(book.venue,book.marketId),book);}
+  resetBooks(){this.books.clear();}
+  setFair(venue:Venue,market:string,v:PriceInt,now:number){const k=marketKey(venue,market);this.fair.set(k,{value:v,atMs:now});this.ledger.mark(venue,market,v,now,'live-mark:'+k+':'+now);this.ledger.markout(venue,market,v,now);}
   bootstrap(accounts:AccountSnapshot[]){
     if(this.armed||accounts.length!==2||new Set(accounts.map(x=>x.venue)).size!==2||accounts.some(a=>a.orders.length||a.positions.some(p=>p.netYes!==0))||this.ledger.positions().some(p=>p.net!==0))throw new Error('live startup requires flat dedicated venue accounts and no open orders');
     for(const a of accounts){this.capital.updateBalance(a.venue,a.total,a.free);this.initial.set(a.venue,a.total);}this.armed=true;
@@ -52,8 +54,8 @@ export class LiveManager{
       if(!o){if(!this.placing.has(f.venue))throw new Error('unknown private execution');const k=this.key(f.venue,f.orderId),xs=this.bufferedFills.get(k)??[];if(xs.length>=100)throw new Error('private execution buffer overflow');xs.push(f);this.bufferedFills.set(k,xs);return;}
       if(isTerminal(o)&&o.status!=='FILLED')throw new Error('execution arrived after terminal confirmation');
       if(!this.registry.applyFill(f))return;
-      const market=marketKey(f.venue,f.marketId),fair=this.fair.get(market)??o.price;
-      if(!this.ledger.recordFill(f,fair))throw new Error('ledger/OMS duplicate mismatch');
+      const market=marketKey(f.venue,f.marketId),fair=this.fair.get(market);
+      if(!this.ledger.recordFill(f,fair?.value??o.price,{contract:o.contract,fairAtMs:fair?.atMs,book:this.books.get(market),quoteCreatedAtMs:o.createdMs}))throw new Error('ledger/OMS duplicate mismatch');
       const amount=notional(o.side==='BID'?o.price:complement(o.price),f.qty);this.capital.fill(o.clientId,amount);
       this.committed.set(market,(this.committed.get(market)??0n)+amount);
       const d=f.side==='BID'?f.qty:-f.qty;this.net.set(o.contract.id,qty((this.net.get(o.contract.id)??0)+d));this.venueNet.set(market,qty((this.venueNet.get(market)??0)+d));this.seen.add(seen);

@@ -12,7 +12,7 @@ export interface Level { price: PriceInt; qty: QtyInt }
 export interface BookSnapshot { venue: Venue; marketId: string; atMs: number; sequence?: number; bids: Level[]; asks: Level[] }
 export interface Quote { contract: CanonicalContract; side: Side; price: PriceInt; qty: QtyInt; clientId: string }
 export type OrderStatus = "PENDING" | "RESTING" | "PARTIAL" | "CANCEL_PENDING" | "FILLED" | "CANCELED" | "REJECTED" | "EXPIRED";
-export interface OrderState extends Quote { venueOrderId?: string; status: OrderStatus; filled: QtyInt; remaining: QtyInt; updatedMs: number }
+export interface OrderState extends Quote { venueOrderId?: string; status: OrderStatus; filled: QtyInt; remaining: QtyInt; createdMs?:number; updatedMs: number }
 export interface FillEvent { venue: Venue; marketId: string; orderId: string; fillId: string; side: Side; price: PriceInt; qty: QtyInt; fee: MoneyInt; atMs: number; maker?:boolean }
 export interface Position { marketId: string; netYes: QtyInt; available: QtyInt }
 export interface StreamEvent { venue: Venue; channel: string; data: unknown; atMs: number }

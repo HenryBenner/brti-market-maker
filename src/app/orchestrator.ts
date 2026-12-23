@@ -23,6 +23,7 @@ import {ToxicityGuard,FlowZScore} from "../risk/toxicity-guard.js";
 import {CapitalAllocator} from "../risk/capital-allocator.js";
 import {OrderRegistry} from "../oms/order-registry.js";
 import {Ledger} from "../accounting/ledger.js";
+import {startupConfig} from "../accounting/paper-breaker.js";
 import {MicrostructureReplay,type ReplayEvent} from "../sim/microstructure-replay.js";
 import {CrossVenueMM} from "../strategy/cross-venue-mm.js";
 import {StructuralLadderQuoter,structuralSurface} from "../strategy/structural-ladder-quoter.js";
@@ -120,7 +121,7 @@ export class PaperEngine{
   private readonly capital:CapitalAllocator;
   private readonly guard:ToxicityGuard;
   private readonly strategy:IQuotingStrategy;private fillCount=0;private quoteCount=0;
-  private fair=new Map<string,{probability:number;varianceSeconds:number}>();
+  private fair=new Map<string,{probability:number;varianceSeconds:number}>();private fairAtMs?:number;
   private started=false;
   constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger){
     this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(profile.capitalCapMicros);
@@ -149,7 +150,7 @@ export class PaperEngine{
       if(cs[0].kind==="UP_DOWN"){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
       else for(const [id,f] of structuralSurface(cs,input,this.books,now,this.profile.maxFeedAgeMs))fair.set(id,f);
     }catch{if(this.started)this.guard.halt("pricing feed or window invalid");}}
-    if(fair.size){this.started=true;this.fair=fair;}
+    if(fair.size){this.started=true;this.fair=fair;this.fairAtMs=now;}
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;this.guard.inspect(now,f.probability,(c.windowEndMs-now)/1000,latestZ,e.kind==="spot"&&e.tick.depleted,c.id);}
     if(polyMaintenance(now))this.guard.halt("PolyUS maintenance");
     await Promise.resolve();
@@ -157,9 +158,9 @@ export class PaperEngine{
     if(e.kind==="book"||e.kind==="trade")this.sim.step(e);
     for(;this.fillCount<this.sim.fills.length;this.fillCount++){
       const f=this.sim.fills[this.fillCount],q=this.quotes.get(f.id);if(!q)throw new Error("unknown simulated order");
-      const fairInt=price(Math.round((this.fair.get(q.contract.id)?.probability??q.price/10000)*10000));
+      const mark=this.fair.get(q.contract.id),fairInt=price(Math.round((mark?.probability??q.price/10000)*10000));
       const ev={venue:q.contract.venue,marketId:q.contract.marketId,orderId:f.id,fillId:f.id+":"+this.fillCount,side:q.side,price:f.price,qty:f.qty,fee:0n,atMs:f.atMs};
-      this.ledger.recordFill(ev,fairInt);this.registry.applyFill(ev);
+      this.ledger.recordFill(ev,fairInt,{contract:q.contract,fairAtMs:mark?this.fairAtMs:undefined,book:this.books.get(marketKey(q.contract.venue,q.contract.marketId)),quoteCreatedAtMs:this.registry.get(f.id)?.createdMs});this.registry.applyFill(ev);
       this.capital.fill(f.id,notional(q.side==="BID"?q.price:complement(q.price),f.qty));
       const direction=q.side==="BID"?1:-1,market=marketKey(q.contract.venue,q.contract.marketId);
       this.net.set(q.contract.id,qty((this.net.get(q.contract.id)??0)+direction*f.qty));
@@ -191,6 +192,7 @@ async function replay(path:string,manifest:string){
   const profile=getProfile(process.env.PROFILE??"15m-canary"),contracts=loadManifest(manifest).filter(c=>profile.kinds.includes(c.kind)||profile.referenceKinds?.includes(c.kind));
   if(profile.kinds.includes("UP_DOWN")&&!matchContracts(contracts).length)throw new Error("no exact cross-venue match");
   const ledger=new Ledger(join(DATA,"paper-"+Date.now()+".db"));
+  ledger.recordRunConfig(startupConfig("replay",profile,"halt"));
   try{const paper=new PaperEngine(profile,contracts,ledger);let count=0,previous=0;
     const lines=createInterface({input:createReadStream(path),crlfDelay:Infinity});
     for await(const line of lines){if(!line.trim())continue;const e=JSON.parse(line) as CaptureEvent;if(!Number.isSafeInteger(e.atMs)||e.atMs<previous)throw new Error("invalid replay timestamp");previous=e.atMs;await paper.step(e);count++;}

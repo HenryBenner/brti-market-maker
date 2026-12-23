@@ -12,7 +12,7 @@ export class OrderRegistry{
   get(id:string){const x=this.orders.get(id);return x?{...x}:undefined;}
   submit(quotes:readonly Quote[],now:number){
     assertNonCrossing([...this.active,...quotes]);for(const q of quotes)if(this.orders.has(q.clientId))throw new Error("duplicate order");
-    for(const q of quotes)this.save({...q,status:"PENDING",filled:qty(0),remaining:q.qty,updatedMs:now});
+    for(const q of quotes)this.save({...q,status:"PENDING",filled:qty(0),remaining:q.qty,createdMs:now,updatedMs:now});
   }
   /** An HTTP accepted ID maps the order, but never marks it resting. */
   acknowledge(id:string,venueOrderId:string,now:number){
