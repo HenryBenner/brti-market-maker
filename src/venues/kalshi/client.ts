@@ -1,16 +1,23 @@
 import { KalshiAuth } from "./auth.js";
-import { requestJson,TokenBucket } from "../common.js";
+import { requestJson,configuredBucket,rateLimited,type RequestPriority } from "../common.js";
 export const KALSHI_DEMO={rest:"https://demo-api.kalshi.co",ws:"wss://demo-api.kalshi.co/trade-api/ws/v2"};
 export const KALSHI_PROD={rest:"https://external-api.kalshi.com",ws:"wss://external-api-ws.kalshi.com/trade-api/ws/v2"};
 export class KalshiClient {
-  private readonly reads=new TokenBucket(20,40);
-  private readonly writes=new TokenBucket(20,60,20);
-  constructor(readonly auth:KalshiAuth,readonly env=KALSHI_DEMO,private readonly fetcher=fetch,private readonly allowWrites=false){}
-  request=async(method:string,path:string,body?:unknown,urgent=false,cost=10):Promise<unknown>=>{
+  private readonly reads;private readonly writes;private blocked=false;
+  constructor(readonly auth:KalshiAuth,readonly env=KALSHI_DEMO,private readonly fetcher=fetch,private readonly allowWrites=false){
+    this.reads=configuredBucket("KALSHI_READ",allowWrites?[200,600,20]:[20,40,0],allowWrites,10);
+    this.writes=configuredBucket("KALSHI_WRITE",allowWrites?[100,100,20]:[20,60,20],allowWrites,10);
+  }
+  get cancelBatchSize(){return Math.min(20,Math.max(1,Math.floor(this.writes.urgentChunkCapacity/2)));}
+  get createBatchSize(){return Math.min(4,Math.floor(this.writes.ordinaryCapacity/10));}
+  blockPlacements(){this.blocked=true;}
+  request=async(method:string,path:string,body?:unknown,urgent:RequestPriority=false,cost=10):Promise<unknown>=>{
     if(!path.startsWith("/trade-api/v2/")) throw new Error("Kalshi path must include V2 prefix");
     if(method!=="GET"&&!this.allowWrites) throw new Error("Kalshi writes are disabled");
-    await (method==="GET"?this.reads:this.writes).take(cost,urgent);
-    return requestJson(this.fetcher,this.env.rest+path,method,this.auth.headers(method,path),body);
+    return rateLimited(method==="GET"?this.reads:this.writes,cost,urgent,this.allowWrites&&(method==="GET"||!!urgent),()=>{
+      if(this.blocked&&method!=="GET"&&!urgent)throw new Error("Kalshi placements blocked by emergency halt");
+      return requestJson(this.fetcher,this.env.rest+path,method,this.auth.headers(method,path),body);
+    });
   };
   markets(series:string){return this.request("GET","/trade-api/v2/markets?status=open&series_ticker="+encodeURIComponent(series));}
   market(ticker:string){return this.request("GET","/trade-api/v2/markets/"+encodeURIComponent(ticker));}

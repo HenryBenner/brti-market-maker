@@ -1,6 +1,6 @@
 import { formatPrice,formatQty,snap } from "../../core/fixed-point.js";
 import { assertNonCrossing,type Quote,type OrderState } from "../../core/types.js";
-import type { Sender } from "../common.js";
+import type { Sender,RequestPriority } from "../common.js";
 const ROOT="/trade-api/v2/portfolio/events/orders";
 const GROUP="/trade-api/v2/portfolio/order_groups";
 export function kalshiPayload(q:Quote,group:string,now=Date.now()){
@@ -8,16 +8,16 @@ export function kalshiPayload(q:Quote,group:string,now=Date.now()){
   if(snap(q.price,q.contract.ticks,q.side)!==q.price)throw new Error("unsnapped quote");
   const expiry=Math.floor((q.contract.windowEndMs-15_000)/1000);
   if(expiry*1000<=now)throw new Error("quote past expiry cutoff");
-  return {ticker:q.contract.marketId,client_order_id:q.clientId,side:q.side.toLowerCase(),count:formatQty(q.qty),price:formatPrice(q.price),time_in_force:"good_till_canceled",expiration_time:expiry,self_trade_prevention_type:"taker_at_cross",post_only:true,cancel_order_on_pause:true,order_group_id:group,exchange_index:-1};
+  return {ticker:q.contract.marketId,client_order_id:q.clientId,side:q.side.toLowerCase(),count:formatQty(q.qty),price:formatPrice(q.price),time_in_force:"good_till_canceled",expiration_time:expiry,self_trade_prevention_type:"taker_at_cross",post_only:true,cancel_order_on_pause:true,order_group_id:group,exchange_index:q.contract.exchangeIndex??-1};
 }
 export class KalshiExecutor {
-  constructor(private readonly send:Sender,private readonly group:string){}
+  constructor(private readonly send:Sender,private readonly group:string,private readonly exchangeIndex?:number){}
   create(q:Quote,resting:readonly Quote[]=[]){assertNonCrossing([...resting,q]);return this.send("POST",ROOT,kalshiPayload(q,this.group));}
   batchCreate(quotes:readonly Quote[],resting:readonly Quote[]=[]){assertNonCrossing([...resting,...quotes]);if(!quotes.length||quotes.length>4)throw new Error("batch size 1-4 for configured budget");return this.send("POST",ROOT+"/batched",{orders:quotes.map(q=>kalshiPayload(q,this.group))},false,quotes.length*10);}
-  cancel(orderId:string,market:string){return this.send("DELETE",ROOT+"/"+encodeURIComponent(orderId)+"?market_ticker="+encodeURIComponent(market)+"&exchange_index=-1",undefined,true,2);}
-  batchCancel(orders:readonly {orderId:string;marketId:string}[]){if(!orders.length||orders.length>20)throw new Error("batch size 1-20");return this.send("DELETE",ROOT+"/batched",{orders:orders.map(o=>({order_id:o.orderId,market_ticker:o.marketId,exchange_index:-1}))},true,orders.length*2);}
+  cancel(orderId:string,market:string,priority:RequestPriority=true){return this.send("DELETE",ROOT+"/"+encodeURIComponent(orderId)+"?market_ticker="+encodeURIComponent(market)+"&exchange_index=-1",undefined,priority,2);}
+  batchCancel(orders:readonly {orderId:string;marketId:string}[],priority:RequestPriority=true){if(!orders.length||orders.length>20)throw new Error("batch size 1-20");return this.send("DELETE",ROOT+"/batched",{orders:orders.map(o=>({order_id:o.orderId,market_ticker:o.marketId,exchange_index:-1}))},priority,orders.length*2);}
   decrease(order:OrderState,remaining:OrderState["remaining"]){if(!order.venueOrderId||remaining<=0||remaining>=order.remaining)throw new Error("invalid decrease");return this.send("POST",ROOT+"/"+encodeURIComponent(order.venueOrderId)+"/decrease",{reduce_to:formatQty(remaining),market_ticker:order.contract.marketId,exchange_index:-1},false);}
   amend(order:OrderState,newRemaining:OrderState["remaining"]){if(!order.venueOrderId||newRemaining<=0||newRemaining>=order.remaining)throw new Error("only queue-preserving reductions supported");return this.send("POST",ROOT+"/"+encodeURIComponent(order.venueOrderId)+"/amend",{ticker:order.contract.marketId,side:order.side.toLowerCase(),price:formatPrice(order.price),count:formatQty((order.filled+newRemaining) as OrderState["remaining"]),exchange_index:-1});}
-  createGroup(contractsLimit:OrderState["qty"]){return this.send("POST",GROUP+"/create",{contracts_limit_fp:formatQty(contractsLimit)});}
-  emergencyHalt(){if(!this.group)throw new Error("missing order group");return this.send("PUT",GROUP+"/"+encodeURIComponent(this.group)+"/trigger",undefined,true);}
+  createGroup(contractsLimit:OrderState["qty"],exchangeIndex:number){if(!Number.isSafeInteger(exchangeIndex)||exchangeIndex<0)throw new Error("invalid group exchange index");return this.send("POST",GROUP+"/create",{contracts_limit_fp:formatQty(contractsLimit),exchange_index:exchangeIndex});}
+  emergencyHalt(){if(!this.group||this.exchangeIndex===undefined)throw new Error("missing order group or shard");return this.send("PUT",GROUP+"/"+encodeURIComponent(this.group)+"/trigger?exchange_index="+this.exchangeIndex,undefined,"emergency");}
 }

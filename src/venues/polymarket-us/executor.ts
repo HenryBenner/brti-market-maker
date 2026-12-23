@@ -1,6 +1,6 @@
 import { formatPrice,parseQty,snap } from "../../core/fixed-point.js";
 import { assertNonCrossing,type Quote } from "../../core/types.js";
-import type { Sender } from "../common.js";
+import type { Sender,RequestPriority } from "../common.js";
 const ROOT="/v1/orders/batched";
 export function polyPayload(q:Quote,now=Date.now()){
   assertNonCrossing([q]);if(q.contract.venue!=="polymarket-us"||snap(q.price,q.contract.ticks,q.side)!==q.price)throw new Error("invalid PolyUS tick");
@@ -25,5 +25,5 @@ export class PolyExecutor{
     checkCount(entries.length);assertNonCrossing([...resting,...entries.map(e=>e.quote)]);if(!this.ready()||polyMaintenance(Date.now()))throw new Error("PolyUS not ready");
     return this.send("POST",ROOT+"/modify",{orders:entries.map(e=>{const p=polyPayload(e.quote);return {orderId:e.orderId,marketSlug:p.marketSlug,price:p.price,quantity:p.quantity,participateDontInitiate:true,goodTillTime:p.goodTillTime};})});
   }
-  cancel(orders:readonly {orderId:string;marketId:string}[]){checkCount(orders.length);return this.send("POST",ROOT+"/cancel",{orders:orders.map(o=>({orderId:o.orderId,marketSlug:o.marketId}))},true);}
+  cancel(orders:readonly {orderId:string;marketId:string}[],priority:RequestPriority=true){checkCount(orders.length);return this.send("POST",ROOT+"/cancel",{orders:orders.map(o=>({orderId:o.orderId,marketSlug:o.marketId}))},priority);}
 }

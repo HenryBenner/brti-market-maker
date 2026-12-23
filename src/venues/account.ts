@@ -1,27 +1,41 @@
 import {decimalInt,parseQty,type QtyInt} from '../core/fixed-point.js';
 import type {CanonicalContract,OrderStatus,Position,Venue} from '../core/types.js';
-import {array,decimal,object,string,HttpError} from './common.js';
+import {array,decimal,object,string,HttpError,type RequestPriority} from './common.js';
 import type {KalshiClient} from './kalshi/client.js';
 import type {PolyClient} from './polymarket-us/client.js';
 import {parsePositionSnapshot} from './polymarket-us/private-stream.js';
-export interface OrderObservation {venue:Venue;id:string;marketId:string;clientId?:string;status:OrderStatus;filled:QtyInt;remaining:QtyInt}
+export interface OrderObservation {venue:Venue;id:string;marketId:string;clientId?:string;status:OrderStatus;filled:QtyInt;remaining:QtyInt;executionType?:string}
 export interface AccountSnapshot {venue:Venue;free:bigint;total:bigint;positions:Position[];orders:OrderObservation[]}
 const dollars=(x:unknown)=>BigInt(decimalInt(decimal(x),6));
 function kalshiStatus(s:unknown,filled:number):OrderStatus{
   if(s==='resting')return filled?'PARTIAL':'RESTING';if(s==='executed')return 'FILLED';if(s==='canceled')return 'CANCELED';if(s==='pending')return 'PENDING';throw new Error('unsupported Kalshi order status');
 }
 function polyStatus(s:unknown):OrderStatus{
-  switch(s){case 'ORDER_STATE_NEW':return 'RESTING';case 'ORDER_STATE_PARTIALLY_FILLED':return 'PARTIAL';case 'ORDER_STATE_FILLED':return 'FILLED';case 'ORDER_STATE_CANCELED':case 'ORDER_STATE_CANCELLED':return 'CANCELED';case 'ORDER_STATE_REJECTED':return 'REJECTED';case 'ORDER_STATE_EXPIRED':return 'EXPIRED';case 'ORDER_STATE_PENDING_NEW':return 'PENDING';case 'ORDER_STATE_PENDING_CANCEL':return 'CANCEL_PENDING';default:throw new Error('unsupported PolyUS order status');}
+  switch(s){case 'ORDER_STATE_NEW':return 'RESTING';case 'ORDER_STATE_PARTIALLY_FILLED':return 'PARTIAL';case 'ORDER_STATE_FILLED':return 'FILLED';case 'ORDER_STATE_CANCELED':case 'ORDER_STATE_CANCELLED':return 'CANCELED';case 'ORDER_STATE_REJECTED':return 'REJECTED';case 'ORDER_STATE_EXPIRED':return 'EXPIRED';case 'ORDER_STATE_PENDING_NEW':case 'ORDER_STATE_PENDING_RISK':case 'ORDER_STATE_PENDING_REPLACE':case 'ORDER_STATE_REPLACED':return 'PENDING';case 'ORDER_STATE_PENDING_CANCEL':return 'CANCEL_PENDING';default:throw new Error('unsupported PolyUS order status');}
 }
 export function kalshiOrder(raw:unknown):OrderObservation{
   const x=object(raw),filled=parseQty(decimal(x.fill_count_fp)),remaining=parseQty(decimal(x.remaining_count_fp));return {venue:'kalshi',id:string(x.order_id),marketId:string(x.ticker),clientId:typeof x.client_order_id==='string'?x.client_order_id:undefined,status:kalshiStatus(x.status,filled),filled,remaining};
 }
 export function polyOrder(raw:unknown):OrderObservation{
-  const x=object(raw);return {venue:'polymarket-us',id:string(x.id),marketId:string(x.marketSlug),status:polyStatus(x.state),filled:parseQty(decimal(x.cumQuantity)),remaining:parseQty(decimal(x.leavesQuantity))};
+  const x=object(raw);return {venue:'polymarket-us',id:string(x.id),marketId:string(x.marketSlug),status:polyStatus(x.state),filled:parseQty(decimal(x.cumQuantity??0)),remaining:parseQty(decimal(x.leavesQuantity??0)),...(x.state==='ORDER_STATE_PENDING_REPLACE'||x.state==='ORDER_STATE_REPLACED'?{executionType:'EXECUTION_TYPE_REPLACE'}:{})};
 }
-async function kalshiPages(k:Pick<KalshiClient,'request'>,path:string,field:string){
+async function kalshiPages(k:Pick<KalshiClient,'request'>,path:string,field:string,priority:RequestPriority=false,maxPages=100){
   const out:unknown[]=[];let cursor='';const seen=new Set<string>();
-  for(let n=0;;n++){if(n>=100||seen.has(cursor))throw new Error('incomplete account pagination');seen.add(cursor);const x=object(await k.request('GET',path+(cursor?'&cursor='+encodeURIComponent(cursor):'')));out.push(...array(x[field]));cursor=typeof x.cursor==='string'?x.cursor:'';if(!cursor)return out;}
+  for(let n=0;;n++){if(n>=maxPages||seen.has(cursor))throw new Error('incomplete account pagination');seen.add(cursor);const x=object(await k.request('GET',path+(cursor?'&cursor='+encodeURIComponent(cursor):''),undefined,priority));out.push(...array(x[field]));cursor=typeof x.cursor==='string'?x.cursor:'';if(!cursor)return out;}
+}
+export async function kalshiRecentOrders(k:Pick<KalshiClient,'request'>,ticker:string,createdMs:number){
+  const path='/trade-api/v2/portfolio/orders?limit=200&ticker='+encodeURIComponent(ticker)+'&min_ts='+Math.max(0,Math.floor(createdMs/1000)-5);
+  return (await kalshiPages(k,path,'orders','emergency',3)).map(kalshiOrder);
+}
+export async function kalshiOpenOrders(k:Pick<KalshiClient,'request'>,priority:RequestPriority=false){
+  return (await kalshiPages(k,'/trade-api/v2/portfolio/orders?limit=200&status=resting','orders',priority)).map(kalshiOrder);
+}
+export async function polyOpenOrders(p:Pick<PolyClient,'request'>,priority:RequestPriority=false,market?:string){
+  return array(object(await p.request('GET','/v1/orders/open'+(market?'?slugs='+encodeURIComponent(market):''),undefined,priority)).orders).map(polyOrder);
+}
+export async function polyRecentTradeCount(p:Pick<PolyClient,'request'>,market:string){
+  // V1 portfolio activities expose trades, not the client-created order ID.
+  return array(object(await p.request('GET','/v1/portfolio/activities?limit=100&types=ACTIVITY_TYPE_TRADE&marketSlug='+encodeURIComponent(market),undefined,'emergency')).activities).length;
 }
 export async function kalshiAccount(k:Pick<KalshiClient,'request'>):Promise<AccountSnapshot>{
   const [balance,positions,orders]=await Promise.all([k.request('GET','/trade-api/v2/portfolio/balance'),kalshiPages(k,'/trade-api/v2/portfolio/positions?limit=200&count_filter=position','market_positions'),kalshiPages(k,'/trade-api/v2/portfolio/orders?limit=200&status=resting','orders')]);
@@ -36,8 +50,8 @@ export async function polyAccount(p:Pick<PolyClient,'request'>):Promise<AccountS
   for(let i=0;;i++){if(i>=100||seen.has(cursor))throw new Error('incomplete PolyUS position pagination');seen.add(cursor);const page=object(await p.request('GET','/v1/portfolio/positions?limit=100'+(cursor?'&cursor='+encodeURIComponent(cursor):'')));positions.push(...parsePositionSnapshot(page));if(page.eof===true||(!page.nextCursor&&page.eof!==false))break;cursor=string(page.nextCursor);}
   return {venue:'polymarket-us',free,total:total>free?total:free,positions,orders:array(object(orders).orders).map(polyOrder)};
 }
-export async function orderStatus(k:Pick<KalshiClient,'request'>,p:Pick<PolyClient,'request'>,venue:Venue,id:string):Promise<OrderObservation>{
-  const x=venue==='kalshi'?object(await k.request('GET','/trade-api/v2/portfolio/orders/'+encodeURIComponent(id))):object(await p.request('GET','/v1/order/'+encodeURIComponent(id)));
+export async function orderStatus(k:Pick<KalshiClient,'request'>,p:Pick<PolyClient,'request'>,venue:Venue,id:string,priority:RequestPriority=false):Promise<OrderObservation>{
+  const x=venue==='kalshi'?object(await k.request('GET','/trade-api/v2/portfolio/orders/'+encodeURIComponent(id),undefined,priority)):object(await p.request('GET','/v1/order/'+encodeURIComponent(id),undefined,priority));
   return venue==='kalshi'?kalshiOrder(x.order):polyOrder(x.order);
 }
 export async function settlement(k:Pick<KalshiClient,'market'>,p:Pick<PolyClient,'publicGet'>,c:CanonicalContract):Promise<boolean|undefined>{

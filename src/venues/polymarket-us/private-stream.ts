@@ -2,6 +2,7 @@ import { parseQty,parsePrice,decimalInt } from "../../core/fixed-point.js";
 import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,decimal,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { PolyClient } from "./client.js";
+import {polyOrder,type OrderObservation} from "../account.js";
 export function parsePolyPosition(raw:unknown,marketId?:string):Position{
   const p=object(raw);return {marketId:marketId??string(p.marketSlug),netYes:parseQty(decimal(p.netPositionDecimal??p.netPosition)),available:parseQty(decimal(p.qtyAvailableDecimal??p.qtyAvailable))};
 }
@@ -17,11 +18,21 @@ export function parsePolyFill(raw:unknown):FillEvent|undefined{
   const order=object(x.order),intent=string(order.intent);
   const side=intent==="ORDER_INTENT_BUY_LONG"||intent==="ORDER_INTENT_SELL_SHORT"?"BID":intent==="ORDER_INTENT_BUY_SHORT"||intent==="ORDER_INTENT_SELL_LONG"?"ASK":undefined;
   if(!side)throw new Error("unknown PolyUS fill intent");
-  const fee=object(x.commissionNotionalCollected),px=object(x.lastPx);
-  if(fee.currency!=="USD"||px.currency!=="USD")throw new Error("invalid execution currency");
+  // SDK V1 Execution uses optional boolean aggressor and optional Amount commissionNotionalCollected.
+  const fee=x.commissionNotionalCollected==null?undefined:object(x.commissionNotionalCollected),px=object(x.lastPx);
+  if((fee?.currency!==undefined&&fee.currency!=="USD")||px.currency!=="USD")throw new Error("invalid execution currency");
   const atMs=Date.parse(string(x.transactTime)),size=parseQty(string(x.lastShares));
   if(!Number.isSafeInteger(atMs)||size<=0)throw new Error("invalid PolyUS execution");
-  return {venue:"polymarket-us",marketId:string(order.marketSlug),orderId:string(order.id),fillId:string(x.id),side,price:parsePrice(decimal(px.value)),qty:size,fee:BigInt(decimalInt(decimal(fee.value),6)),atMs};
+  return {venue:"polymarket-us",marketId:string(order.marketSlug),orderId:string(order.id),fillId:string(x.id),side,price:parsePrice(decimal(px.value)),qty:size,fee:BigInt(decimalInt(decimal(fee?.value??0),6)),atMs,maker:typeof x.aggressor==="boolean"?!x.aggressor:undefined};
+}
+export function parsePolyOrderUpdate(raw:unknown):OrderObservation|undefined{
+  const f=object(raw);if(!f.orderSubscriptionUpdate)return;
+  const x=object(object(f.orderSubscriptionUpdate).execution),type=string(x.type);
+  if(!x.order)throw new Error("PolyUS execution missing order state");
+  const obs=polyOrder(x.order);
+  // REPLACE is never enabled in the current OMS. Preserve it for fail-closed handling,
+  // and never interpret a modify rejection as cancellation of the original resting order.
+  return {...obs,executionType:obs.executionType??type};
 }
 export class PolyPrivateStream{
   private socket?:WebSocket;

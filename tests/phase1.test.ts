@@ -59,6 +59,6 @@ test("private fill fees come from execution messages, not estimates",()=>{
  const execution={id:"f",type:"EXECUTION_TYPE_PARTIAL_FILL",order:{id:"o",marketSlug:"m",intent:"ORDER_INTENT_BUY_SHORT"},lastShares:"0.25",lastPx:{value:"0.465",currency:"USD"},commissionNotionalCollected:{value:"-0.010000",currency:"USD"},transactTime:"2026-09-01T00:00:00Z"};
  const p=parsePolyFill({orderSubscriptionUpdate:{execution}});
  assert.equal(p?.side,"ASK");assert.equal(p?.fee,-10000n);assert.equal(p?.price,4650);
- assert.throws(()=>parsePolyFill({orderSubscriptionUpdate:{execution:{...execution,commissionNotionalCollected:undefined}}}));
+ assert.equal(parsePolyFill({orderSubscriptionUpdate:{execution:{...execution,commissionNotionalCollected:undefined}}})?.fee,0n);
 });
 

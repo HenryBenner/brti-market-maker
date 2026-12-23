@@ -4,7 +4,11 @@ import {assertNonCrossing,type Quote,type Side,type CanonicalContract} from "../
 import {binaryVariance,quoteCenters} from "../risk/inventory-skew.js";
 import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js";
+import {logThrottled} from "../core/logger.js";
 export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
+  if(ctx.profile.liveClipBounds&&Math.ceil(ctx.profile.clipMin/c.minimumQty)*c.minimumQty>ctx.profile.clipMax){
+    logThrottled("Live quote skipped: venue minimum/quantity increment incompatible with clip cap",marketKey(c.venue,c.marketId),{venue:c.venue,market:c.marketId,minimumTradeQty:c.minimumQty/100,maxClip:ctx.profile.clipMax/100},15000);return [];
+  }
   const market=marketKey(c.venue,c.marketId),book=ctx.books.get(market),fair=ctx.fair.get(c.id);
   if(!book||!fair||!c.active||ctx.now-book.atMs>ctx.profile.maxFeedAgeMs||ctx.now>=c.windowEndMs-ctx.profile.cutoffSeconds*1000-(ctx.profile.quoteCancelLeadMs??0)||ctx.now<c.windowStartMs||ctx.halted)return [];
   if(c.venue==="polymarket-us"&&polyMaintenance(ctx.now))return [];

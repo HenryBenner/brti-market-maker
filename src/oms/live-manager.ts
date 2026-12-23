@@ -10,6 +10,11 @@ export interface LiveTransport {
   /** Set only by the exchange-free paper transport. */
   paperTrackBankroll?:boolean;
   paperQuoteCancelLeadMs?:number;
+  ensureGroups?(contracts:readonly CanonicalContract[]):Promise<void>;
+  readyForQuote?(q:Quote):boolean;
+  trackedGroup?(id:string):boolean;
+  reconcileCreate?(orders:readonly OrderState[]):Promise<ReadonlyMap<string,OrderObservation>>;
+  openOrders?():Promise<OrderObservation[]>;
   place(q:Quote):Promise<string>;
   placeBatch?(venue:Venue,quotes:readonly Quote[]):Promise<ReadonlyMap<string,string>>;
   cancelBatch?(venue:Venue,orders:readonly OrderState[]):Promise<unknown>;
@@ -40,7 +45,7 @@ export class LiveManager{
   get reason(){return this.failure;}
   get submitting(){return this.busy||this.placing.size>0;}
   get contracts(){return [...this.known.values()];}
-  track(contracts:readonly CanonicalContract[]){for(const c of contracts){const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&prior.id!==c.id){this.halt('contract identity changed');return;}this.known.set(k,c);}}
+  track(contracts:readonly CanonicalContract[]){for(const c of contracts){const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&(prior.id!==c.id||this.transport.readyForQuote&&prior.exchangeIndex!==c.exchangeIndex&&this.registry.active.some(o=>o.contract.venue===c.venue&&o.contract.marketId===c.marketId))){this.halt('contract identity or active exchange shard changed');return;}this.known.set(k,c);}}
   setBook(book:BookSnapshot){this.books.set(marketKey(book.venue,book.marketId),book);}
   resetBooks(){this.books.clear();}
   setFair(venue:Venue,market:string,v:PriceInt,now:number){const k=marketKey(venue,market);this.fair.set(k,{value:v,atMs:now});this.ledger.mark(venue,market,v,now,'live-mark:'+k+':'+now);this.ledger.markout(venue,market,v,now);}
@@ -63,16 +68,22 @@ export class LiveManager{
       const amount=notional(o.side==='BID'?o.price:complement(o.price),f.qty);this.capital.fill(o.clientId,amount);
       this.committed.set(market,(this.committed.get(market)??0n)+amount);
       const d=f.side==='BID'?f.qty:-f.qty;this.net.set(o.contract.id,qty((this.net.get(o.contract.id)??0)+d));this.venueNet.set(market,qty((this.venueNet.get(market)??0)+d));this.seen.add(seen);
+      if(f.venue==='polymarket-us'&&f.fee>0n&&f.maker!==true){this.report('PolyUS positive execution fee: liquidity='+String(f.maker)+' fee_micros='+f.fee);this.ledger.record('poly-fee:'+f.fillId,'unexpected_execution_fee',this.now(),{orderId:f.orderId,fee:f.fee,maker:f.maker});}
       if((o.side==='BID'&&f.price>o.price)||(o.side==='ASK'&&f.price<o.price)||f.maker===false)this.halt('unexpected non-maker or adverse execution');
       const k=this.key(f.venue,f.orderId),pending=this.ahead.get(k);if(pending)this.onOrder(pending.obs);
     }catch(e){this.halt(e instanceof Error?e.message:'fill reconciliation failed');}
   }
   onOrder(obs:OrderObservation){
     try{
+      if(obs.venue==='polymarket-us'&&obs.executionType==='EXECUTION_TYPE_REPLACE')throw new Error('unexpected PolyUS replacement: modify disabled; retaining reservation');
       let o=this.registry.byExchange(obs.venue,obs.id);
       if(!o&&obs.clientId){const local=this.registry.get(obs.clientId);if(local&&local.contract.venue===obs.venue&&local.contract.marketId===obs.marketId){this.registry.acknowledge(local.clientId,obs.id,this.now());o=this.registry.get(local.clientId);}}
       const k=this.key(obs.venue,obs.id);
       if(!o){if(this.placing.has(obs.venue)){if(this.unknownObs.size>100)throw new Error('private order buffer overflow');this.unknownObs.set(k,obs);return;}throw new Error('unexpected private order');}
+      if(obs.venue==='polymarket-us'&&obs.executionType==='EXECUTION_TYPE_REJECTED'&&obs.status!=='REJECTED'){
+        this.report('PolyUS action rejected; original order state retained');
+        // A rejected cancel/modify is not a terminal order rejection.
+      }
       if(obs.marketId!==o.contract.marketId||obs.filled<0||obs.remaining<0||obs.filled>o.qty||obs.filled+obs.remaining>o.qty)throw new Error('order observation mismatch');
       if(obs.filled<o.filled)return; // earlier snapshot received after execution
       if(obs.filled>o.filled){const earlier=this.ahead.get(k);if(!earlier||obs.filled>=earlier.obs.filled)this.ahead.set(k,{obs,since:earlier?.since??this.now()});return;}
@@ -93,7 +104,7 @@ export class LiveManager{
     const quotes:Quote[]=[],epochs=new Map<string,number>();
     if(this.halted||!this.armed)return;
     for(const q of candidates){
-      if(!ready(q)||(this.transport.paperQuoteCancelLeadMs!==undefined&&!this.beforeCutoff(q))||this.halted||!this.capital.reserve(q))continue;
+      if(!ready(q)||this.transport.readyForQuote?.(q)===false||(this.transport.paperQuoteCancelLeadMs!==undefined&&!this.beforeCutoff(q))||this.halted||!this.capital.reserve(q))continue;
       try{this.registry.submit([q],this.now());}catch(e){this.capital.release(q.clientId);throw e;}
       quotes.push(q);epochs.set(q.clientId,this.sideEpoch[q.side]);
     }
@@ -106,7 +117,22 @@ export class LiveManager{
         const obs=this.unknownObs.get(k);this.unknownObs.delete(k);if(obs)this.onOrder(obs);}
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))this.halt('unmatched exchange events during submission');
       await this.cancelMany(quotes.filter(q=>this.halted||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(q)).map(q=>this.registry.get(q.clientId)!));
-    }catch{this.halt('ambiguous order placement: no automatic retry');}finally{this.placing.delete(venue);}
+    }catch{
+      // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
+      this.halt('ambiguous order placement: no automatic retry');
+      try{
+        const recovered=await this.transport.reconcileCreate?.(quotes.map(q=>this.registry.get(q.clientId)!));
+        for(const q of quotes){
+          const obs=recovered?.get(q.clientId);if(!obs)continue;
+          if(obs.venue!==venue||obs.marketId!==q.contract.marketId||obs.clientId!==q.clientId)throw new Error('create reconciliation identity mismatch');
+          this.registry.acknowledge(q.clientId,obs.id,this.now());
+          const k=this.key(venue,obs.id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
+          const earlier=this.unknownObs.get(k);this.unknownObs.delete(k);if(earlier)this.onOrder(earlier);this.onOrder(obs);
+        }
+        await this.cancelMany(quotes.map(q=>this.registry.get(q.clientId)!));
+        this.report('Ambiguous create reconciliation matched '+(recovered?.size??0)+'/'+quotes.length+'; unmatched slots remain locked');
+      }catch(e){this.report('Ambiguous create reconciliation unconfirmed: '+String(e));}
+    }finally{this.placing.delete(venue);}
   }
   private async cancelMany(orders:readonly OrderState[]){
     const groups=new Map<Venue,OrderState[]>(),waiting:Promise<unknown>[]=[];
@@ -137,7 +163,8 @@ export class LiveManager{
   }
   halt(reason:string){
     if(this.failure)return;this.failure=reason;this.ledger.record('halt:'+this.now(),'halt',this.now(),{reason});this.report('HALTED: '+reason);
-    this.cancellation=Promise.allSettled([this.cancelAll('emergency cancellation'),this.transport.emergency()]).then(results=>{if(results.some(r=>r.status==='rejected'))this.report('Emergency cancellation unconfirmed; check exchange manually');});
+    const tasks=this.transport.readyForQuote?[this.transport.emergency(),this.cancelAll('emergency cancellation')]:[this.cancelAll('emergency cancellation'),this.transport.emergency()];
+    this.cancellation=Promise.allSettled(tasks).then(results=>{if(results.some(r=>r.status==='rejected'))this.report('Emergency cancellation unconfirmed; check exchange manually');});
   }
   async waitEmergency(){await this.cancellation;}
   async quote(wanted:readonly Quote[],ready:(q?:Quote)=>boolean){
@@ -145,7 +172,7 @@ export class LiveManager{
     try{
       // Depletion is venue-local, not an OMS integrity failure. Cancel that
       // venue's outstanding orders while preserving the other venue's quotes.
-      wanted=wanted.filter(q=>this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
+      wanted=wanted.filter(q=>this.transport.readyForQuote?.(q)!==false&&this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
       const cancel:OrderState[]=[],reductions:Promise<unknown>[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));

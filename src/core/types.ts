@@ -7,6 +7,7 @@ export interface CanonicalContract {
   kind: ContractKind; windowStartMs: number; windowEndMs: number;
   strike: string; upperStrike?: string; oracle: "CF_BRTI_60S"; tieToYes: boolean;
   ticks: readonly TickRange[]; minimumQty: QtyInt; active: boolean;
+  exchangeIndex?:number;
 }
 export interface Level { price: PriceInt; qty: QtyInt }
 export interface BookSnapshot { venue: Venue; marketId: string; atMs: number; sequence?: number; bids: Level[]; asks: Level[] }

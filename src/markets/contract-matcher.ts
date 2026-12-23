@@ -23,7 +23,7 @@ export function kalshiContract(raw:unknown,a:SettlementAttestation,windowSeconds
   if(kind==="ABOVE_BELOW"&&m.strike_type!=="greater_or_equal"&&m.strike_type!=="greater")throw new Error("unsupported ladder direction");
   if(kind==="RANGE"&&m.strike_type!=="between")throw new Error("unsupported range type");
   const tickRanges:TickRange[]=array(m.price_ranges).map(r=>{const x=object(r);return {start:parsePrice(string(x.start)),end:parsePrice(string(x.end)),step:parsePrice(string(x.step))};});
-  return finalize({venue:"kalshi",marketId:ticker,eventId:string(m.event_ticker),asset:"BTC",kind,windowStartMs:windowEndMs-windowSeconds*1000,windowEndMs,strike:strike(m.floor_strike),upperStrike:kind==="RANGE"?strike(m.cap_strike):undefined,oracle:a.oracle,tieToYes:a.tieToYes,ticks:tickRanges,minimumQty:m.fractional_trading_enabled===true?qty(1):qty(100),active:m.status==="active"||m.status==="open"});
+  return finalize({venue:"kalshi",marketId:ticker,eventId:string(m.event_ticker),asset:"BTC",kind,windowStartMs:windowEndMs-windowSeconds*1000,windowEndMs,strike:strike(m.floor_strike),upperStrike:kind==="RANGE"?strike(m.cap_strike):undefined,oracle:a.oracle,tieToYes:a.tieToYes,ticks:tickRanges,minimumQty:m.fractional_trading_enabled===true?qty(1):qty(100),active:m.status==="active"||m.status==="open",...(typeof m.exchange_index==="number"&&Number.isSafeInteger(m.exchange_index)&&m.exchange_index>=0?{exchangeIndex:m.exchange_index}:{})});
 }
 export function polyContract(raw:unknown,a:SettlementAttestation):CanonicalContract{
   const m=object(object(raw).market??raw),terms=object(m.assetPriceTerms),asset=object(terms.asset),kind=a.kind;verify(a,kind);
