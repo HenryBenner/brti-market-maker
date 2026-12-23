@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {PolyAuth} from "../src/venues/polymarket-us/auth.js";
-import {openPolyMarketStream} from "../src/venues/polymarket-us/market-stream.js";
+import {openPolyMarketStream,polyTrade} from "../src/venues/polymarket-us/market-stream.js";
 import type {ReplayEvent} from "../src/sim/microstructure-replay.js";
 
 const slug="btc-15m-test";
@@ -13,6 +13,22 @@ class FakeSocket extends EventTarget{
 }
 const book=(marketSlug=slug)=>({marketSlug,bids:[{px:{value:"0.49"},qty:"10"}],offers:[{px:{value:"0.51"},qty:"10"}]});
 const trade=(marketSlug=slug)=>({marketSlug,maker:{intent:"ORDER_INTENT_BUY_LONG"},price:{value:"0.50"},quantity:{value:"2.5"}});
+// Actual read-only public trade capture from the 2026-12-23 02:45 UTC BTC market.
+const captured={requestId:"capture",subscriptionType:"SUBSCRIPTION_TYPE_TRADE",trade:{marketSlug:"cpc-btc-updown-15m-2026-12-23-0245z",price:{value:"0.8700",currency:"USD"},quantity:{value:"8.3800",currency:"USD"},tradeTime:"2026-12-23T02:46:30.504248969Z",maker:{side:"ORDER_SIDE_BUY",intent:"ORDER_INTENT_UNDEFINED",outcomeSide:"OUTCOME_SIDE_UNSPECIFIED",action:"ORDER_ACTION_UNSPECIFIED"},taker:{side:"ORDER_SIDE_SELL",intent:"ORDER_INTENT_BUY_SHORT",outcomeSide:"OUTCOME_SIDE_NO",action:"ORDER_ACTION_BUY"},id:"EG6GRTT0172Y",state:"TRADE_STATE_NEW"}};
+test("actual PolyUS BTC print with ORDER_INTENT_UNDEFINED uses maker.side",()=>{
+  assert.deepEqual(polyTrade(captured,100),{kind:"trade",atMs:100,venue:"polymarket-us",marketId:captured.trade.marketSlug,restingSide:"BID",price:8700,qty:838});
+});
+test("PolyUS falls back to maker side only for missing or placeholder intents",()=>{
+  for(const intent of [undefined,"ORDER_INTENT_UNDEFINED","ORDER_INTENT_UNSPECIFIED","ORDER_INTENT_INVALID"]){
+    for(const [side,expected] of [["ORDER_SIDE_BUY","BID"],["ORDER_SIDE_SELL","ASK"]] as const){
+      const raw={trade:{...trade(),maker:{intent,side}}};
+      assert.equal(polyTrade(raw,100)?.restingSide,expected);
+    }
+  }
+  assert.equal(polyTrade({trade:{...trade(),maker:{intent:"ORDER_INTENT_BUY_SHORT",side:"ORDER_SIDE_BUY"}}},100)?.restingSide,"ASK");
+  assert.throws(()=>polyTrade({trade:{...trade(),maker:{intent:"UNKNOWN",side:"ORDER_SIDE_BUY"}}},100),/maker.intent=UNKNOWN/);
+  assert.throws(()=>polyTrade({trade:{...trade(),maker:{intent:"ORDER_INTENT_UNDEFINED",side:"UNKNOWN"}}},100),/maker.side=UNKNOWN/);
+});
 function connect(onEvent?:(event:ReplayEvent)=>void){
   const ws=new FakeSocket(),events:ReplayEvent[]=[],reasons:string[]=[];
   const auth=new PolyAuth("test-key",Buffer.alloc(32).toString("base64"));

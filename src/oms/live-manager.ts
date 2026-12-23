@@ -122,7 +122,7 @@ export class LiveManager{
     }
     await Promise.allSettled(waiting);
   }
-  async cancelAll(reason='quote pause'){this.sideEpoch.BID++;this.sideEpoch.ASK++;this.report(reason);await this.cancelMany(this.registry.active);}
+  async cancelAll(reason='quote pause',report=true){this.sideEpoch.BID++;this.sideEpoch.ASK++;if(report)this.report(reason);await this.cancelMany(this.registry.active);}
   async cancelSide(side:Side,reason='toxic flow'){this.sideEpoch[side]++;await this.cancelMany(this.registry.active.filter(o=>o.side===side));this.report(reason);}
   private async decrease(o:OrderState,target:QtyInt){
     if(!this.transport.decrease||this.reducing.has(o.clientId))return;
@@ -183,7 +183,8 @@ export class LiveManager{
         const actual=accounts.reduce((v,a)=>v+a.total-(this.initial.get(a.venue)??a.total),0n),s=this.ledger.summary(),delta=actual-s.spread_pnl-s.inventory_pnl-s.fees_pnl;
         this.ledger.addPnl('equity:'+this.now(),this.now(),'unexplained_pnl',delta-this.lastDiscrepancy);this.lastDiscrepancy=delta;
       }
-      if(this.ledger.circuitBreaker(Math.max(0,this.now()-3600000)).length)throw new Error('accounting circuit breaker');
+      const breaker=this.ledger.circuitBreaker(Math.max(0,this.now()-3600000));
+      if(breaker.length)throw new Error('accounting circuit breaker: '+breaker.join(', '));
     }catch(e){this.halt(e instanceof Error?e.message:'account reconciliation failed');}
   }
   settle(c:CanonicalContract,yes:boolean){

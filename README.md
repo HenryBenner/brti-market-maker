@@ -50,12 +50,16 @@ Streaming paper uses the same OMS, capital reservations, pricing planner, and ri
 
 The negative spread-plus-30s-markout circuit breaker waits for at least 30 distinct fills with recorded 30s markouts in the rolling one-hour window. Unexplained P&L checks remain active from startup. The sample minimum can be overridden via the third optional parameter to Ledger.circuitBreaker.
 
+Streaming status includes blockedBy, the runtime gate state, BRTI source/receive ages, individual L2 and aggressor ages, subscribed active-book ages, and fair-value errors. A null age means that feed or book has not been observed. Quote paused reports a readiness transition; the periodic status continues reporting while paused. An accounting halt is latched, so it will not resume when prices recover. The paper accounting breaker logs its exact rolling P&L and mature sample count at the halt. Review the results before restarting a paper run; do not automatically reset a live halt.
+
 To diagnose the PolyUS public stream with the production parsers, without placing orders:
 
     npm run build
     npm run poly-check -- <active-15m-market-slug>
 
 Alternatively set POLYMARKET_MARKET_SLUGS to a comma-separated list and run npm run poly-check without arguments. The command uses only PolyUS credentials, listens for 15 seconds after opening the socket, and prints book and trade counts per subscribed market. Zero valid trades is inconclusive. Out-of-scope and malformed prints are ignored with rate-limited logs; malformed subscribed books and real socket/subscription errors still fail closed and report their cause.
+
+Public PolyUS trades can report maker.intent=ORDER_INTENT_UNDEFINED with a valid maker.side, as verified in a read-only 15-minute BTC trade capture. For undefined, unspecified, invalid or missing intents, the trade parser uses ORDER_SIDE_BUY or ORDER_SIDE_SELL as the resting YES-book direction. Unknown or ambiguous directions remain rejected.
 
 Record and soak are read-only. They use explicit comma-separated KALSHI_MARKET_TICKERS and POLYMARKET_MARKET_SLUGS and rotate public capture JSONL at 128 MiB with bounded archives. The capture includes books, trades, BRTI observations, spot L2 and Coinbase/Kraken signed aggressor trades (Binance is optional). Soak defaults to 48 hours. SOAK_HOURS can shorten the run but cannot report a 48-hour pass. The fixed-subscription recorder does not roll contracts; use streaming paper for rolling discovery. Private payloads and secrets are never captured.
 

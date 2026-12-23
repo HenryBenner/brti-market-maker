@@ -6,6 +6,7 @@ import type {FillEvent,OrderState,Venue} from "../core/types.js";
 type Bucket="spread_pnl"|"markout_5s"|"markout_30s"|"inventory_pnl"|"fees_pnl"|"unexplained_pnl";
 const buckets:Bucket[]=["spread_pnl","markout_5s","markout_30s","inventory_pnl","fees_pnl","unexplained_pnl"];
 const safeJson=(x:unknown)=>JSON.stringify(x,(_,v)=>typeof v==="bigint"?v.toString():v);
+export const DEFAULT_MIN_MARKOUT_FILLS=30;
 export class Ledger{
   private readonly db:DatabaseSync;
   constructor(path:string){
@@ -61,13 +62,16 @@ export class Ledger{
     for(const row of this.db.prepare("SELECT bucket,amount FROM pnl WHERE at_ms>=?").all(since)){out[row.bucket as Bucket]+=BigInt(String(row.amount));}return out;
   }
   rollingVolume(since:number){return this.db.prepare("SELECT volume FROM fills WHERE at_ms>=?").all(since).reduce((n,r)=>n+BigInt(String(r.volume)),0n);}
-  circuitBreaker(since:number,threshold=5_000_000n,minMarkoutFills=30){
+  markoutSampleSize(since:number){
+    const {count}=this.db.prepare("SELECT COUNT(*) AS count FROM fills f JOIN pnl p ON p.id=f.id||':markout_30s' AND p.bucket='markout_30s' WHERE f.at_ms>=? AND p.at_ms>=?").get(since,since) as {count:number};
+    return count;
+  }
+  circuitBreaker(since:number,threshold=5_000_000n,minMarkoutFills=DEFAULT_MIN_MARKOUT_FILLS){
     const s=this.summary(since),volume=this.rollingVolume(since),unexplained=s.unexplained_pnl<0n?-s.unexplained_pnl:s.unexplained_pnl;
     const reasons:string[]=[];if(unexplained>threshold||(volume>0n&&unexplained*100n>volume*2n))reasons.push("unexplained PnL");
     if(s.spread_pnl+s.markout_30s<0n){
       // Only distinct fills inside the rolling window with a recorded 30s markout qualify.
-      const {count}=this.db.prepare("SELECT COUNT(*) AS count FROM fills f JOIN pnl p ON p.id=f.id||':markout_30s' AND p.bucket='markout_30s' WHERE f.at_ms>=? AND p.at_ms>=?").get(since,since) as {count:number};
-      if(count>=minMarkoutFills)reasons.push("negative spread plus 30s markout");
+      if(this.markoutSampleSize(since)>=minMarkoutFills)reasons.push("negative spread plus 30s markout");
     }
     return reasons;
   }

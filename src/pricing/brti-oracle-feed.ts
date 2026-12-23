@@ -30,22 +30,30 @@ export interface SpotTick { source:SpotSource; atMs:number; bid:number; ask:numb
 export class OracleState{
   private brti?:BrtiTick;private seconds=new Map<number,number>();
   private spots=new Map<SpotSource,SpotTick>();private returns:number[]=[];private previousSecond?:number;
-  private lastSecondMs=-Infinity;
-  reset(){this.brti=undefined;this.spots.clear();this.seconds.clear();this.returns=[];this.previousSecond=undefined;this.lastSecondMs=-Infinity;}
+  private lastSecondMs=-Infinity;private lastSecondReceivedMs=-Infinity;
+  reset(){this.brti=undefined;this.spots.clear();this.seconds.clear();this.returns=[];this.previousSecond=undefined;this.lastSecondMs=-Infinity;this.lastSecondReceivedMs=-Infinity;}
   ingestBrti(t:BrtiTick){
     if(t.hz===5&&(!this.brti||t.atMs>=this.brti.atMs))this.brti=t;
     if(t.hz===1&&t.atMs>this.lastSecondMs){
-      this.lastSecondMs=t.atMs;this.seconds.set(Math.floor(t.atMs/1000)*1000,t.value);
+      this.lastSecondMs=t.atMs;this.lastSecondReceivedMs=t.receivedMs;this.seconds.set(Math.floor(t.atMs/1000)*1000,t.value);
       if(this.previousSecond)this.returns.push(Math.log(t.value/this.previousSecond));
       if(this.returns.length>120)this.returns.shift();this.previousSecond=t.value;
       while(this.seconds.size>180)this.seconds.delete(this.seconds.keys().next().value!);
     }
   }
   ingestSpot(t:SpotTick){if(t.bid<=0||t.ask<=t.bid||t.bidQty<0||t.askQty<0||!Number.isFinite(t.signedFlow))throw new Error("invalid spot tick");this.spots.set(t.source,t);}
+  diagnostics(now:number){
+    const age=(at:number|undefined)=>at!==undefined&&Number.isFinite(at)?now-at:null;
+    return {maxAgeMs:1500,brti5SourceAgeMs:age(this.brti?.atMs),brti5ReceivedAgeMs:age(this.brti?.receivedMs),
+      brti1SourceAgeMs:age(this.lastSecondMs),brti1ReceivedAgeMs:age(this.lastSecondReceivedMs),
+      coinbaseL2AgeMs:age(this.spots.get("coinbase")?.atMs),krakenL2AgeMs:age(this.spots.get("kraken")?.atMs),
+      volatilitySamples:this.returns.length,volatilitySamplesRequired:20};
+  }
   snapshot(now:number,endMs:number,beta=0.5){
     if(!this.brti||now-this.brti.receivedMs>1500||now-this.brti.atMs>1500)throw new Error("stale BRTI");
     const fresh=[...this.spots.values()].filter(s=>now-s.atMs<=1500);
-    if(!fresh.some(s=>s.source==="coinbase")||!fresh.some(s=>s.source==="kraken"))throw new Error("stale constituent feeds");
+    const stale=(["coinbase","kraken"] as const).filter(source=>!fresh.some(s=>s.source===source));
+    if(stale.length)throw new Error("stale constituent feeds: "+stale.join(", "));
     if(now-this.lastSecondMs>1500)throw new Error("stale BRTI 1Hz");
     if(this.returns.length<20)throw new Error("volatility warmup");
     const leads=fresh.filter(s=>s.source!=="binance").map(s=>(s.bid+s.ask)/2);

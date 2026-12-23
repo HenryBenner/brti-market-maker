@@ -13,8 +13,15 @@ export function parsePolyBook(raw:unknown,atMs=Date.now()):BookSnapshot{
 }
 export function polyTrade(raw:unknown,atMs:number):Extract<ReplayEvent,{kind:"trade"}>|undefined{
   const f=object(raw);if(!f.trade)return;const t=object(f.trade),m=object(t.maker);
-  const intent=string(m.intent),side=intent==="ORDER_INTENT_BUY_LONG"||intent==="ORDER_INTENT_SELL_SHORT"?"BID":intent==="ORDER_INTENT_BUY_SHORT"||intent==="ORDER_INTENT_SELL_LONG"?"ASK":null;
-  if(!side)throw new Error("unknown PolyUS trade direction");
+  const intent=m.intent;
+  let side:"BID"|"ASK"|undefined;
+  if(intent==="ORDER_INTENT_BUY_LONG"||intent==="ORDER_INTENT_SELL_SHORT")side="BID";
+  else if(intent==="ORDER_INTENT_BUY_SHORT"||intent==="ORDER_INTENT_SELL_LONG")side="ASK";
+  else if(intent==null||intent==="ORDER_INTENT_UNDEFINED"||intent==="ORDER_INTENT_UNSPECIFIED"||intent==="ORDER_INTENT_INVALID"){
+    if(m.side==="ORDER_SIDE_BUY")side="BID";
+    else if(m.side==="ORDER_SIDE_SELL")side="ASK";
+  }
+  if(!side)throw new Error("unknown PolyUS trade direction: maker.intent="+(typeof intent==="string"?intent:String(intent??"missing"))+", maker.side="+(typeof m.side==="string"?m.side:"missing or invalid"));
   const quantity=parseQty(decimal(typeof t.quantity==="object"?object(t.quantity).value:t.quantity));
   if(quantity<=0)throw new Error("non-positive PolyUS trade quantity");
   return {kind:"trade",atMs,venue:"polymarket-us",marketId:string(t.marketSlug),restingSide:side,price:parsePrice(decimal(object(t.price).value)),qty:quantity};

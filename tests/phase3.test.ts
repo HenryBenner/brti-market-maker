@@ -41,8 +41,10 @@ test("markout breaker needs 30 distinct mature fills in the rolling window",()=>
    l.markout("kalshi","x",price(4700),31000); // 29 mature fills, one pending.
    l.markout("kalshi","x",price(4700),31001); // Repeated markouts cannot increase the sample.
    const s=l.summary();assert(s.spread_pnl+s.markout_30s<0n);
+   assert.equal(l.markoutSampleSize(0),29);
    assert(!l.circuitBreaker(0).includes(reason));
    l.markout("kalshi","x",price(4700),32000);
+   assert.equal(l.markoutSampleSize(0),30);
    assert(l.circuitBreaker(0).includes(reason));
    assert(!l.circuitBreaker(1001).includes(reason)); // Old fills do not qualify even if marked recently.
  }finally{l.close();}

@@ -27,12 +27,12 @@ export class QuotePlanner{
     const active=contracts.filter(c=>c.windowStartMs<=now&&c.windowEndMs>now),groups=new Map<number,CanonicalContract[]>(),fair=new Map<string,{probability:number;varianceSeconds:number}>();
     for(const c of active){const group=groups.get(c.windowEndMs)??[];group.push(c);groups.set(c.windowEndMs,group);}
     const flows=[...this.flow].map(([source,f])=>({z:f.update(now,0),depleted:now-(this.depletion.get(source)??-Infinity)<=500}));
-    let healthy=true;
+    const fairErrors:{windowEndMs:number;reason:string}[]=[];
     for(const [end,cs] of groups){
       try{const input={...this.oracle.snapshot(now,end),tau:(end-now)/1000,df:this.profile.quantileDf};
         if(cs[0].kind==='UP_DOWN'){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
         else for(const [id,v] of structuralSurface(cs,input,calibrate?this.books:undefined,now,this.profile.maxFeedAgeMs))fair.set(id,v);
-      }catch{healthy=false;}
+      }catch(e){fairErrors.push({windowEndMs:end,reason:e instanceof Error?e.message:String(e)});}
     }
     const throttled=new Set<string>();
     if(calibrate)for(const [id,f] of fair){const history=(this.marks.get(id)??[]).filter(x=>now-x.at<=1000),prior=history.find(x=>now-x.at>=250);history.push({at:now,probability:f.probability});this.marks.set(id,history);
@@ -45,7 +45,30 @@ export class QuotePlanner{
     const bookFresh=(c:CanonicalContract)=>now-(this.books.get(marketKey(c.venue,c.marketId))?.atMs??-Infinity)<=this.profile.maxFeedAgeMs;
     const eligible=active.filter(c=>bookFresh(c)&&(!this.profile.kinds.includes('UP_DOWN')||active.filter(x=>x.id===c.id).every(bookFresh)));
     const tradeReady=this.sources.some(s=>now-(this.tradeSeen.get(s)??-Infinity)<10000);
-    return {fair,eligible,throttled,ready:healthy&&tradeReady&&fair.size>0};
+    return {fair,eligible,throttled,tradeReady,fairErrors,ready:fairErrors.length===0&&tradeReady&&fair.size>0};
+  }
+  diagnostics(now:number,contracts:readonly CanonicalContract[],plan?:ReturnType<QuotePlanner['calculate']>){
+    const active=contracts.filter(c=>c.windowStartMs<=now&&c.windowEndMs>now);
+    const age=(at:number|undefined)=>at===undefined?null:now-at;
+    const books=active.map(c=>{
+      const b=this.books.get(marketKey(c.venue,c.marketId)),ageMs=age(b?.atMs);
+      return {venue:c.venue,marketId:c.marketId,ageMs,state:ageMs===null?'missing':ageMs>this.profile.maxFeedAgeMs?'stale':'fresh',bids:b?.bids.length??0,asks:b?.asks.length??0};
+    });
+    const aggressors=this.sources.map(source=>({source,ageMs:age(this.tradeSeen.get(source))}));
+    const reasons:string[]=[];
+    if(!active.length)reasons.push(contracts.length?'no active settlement window':'no discovered contracts');
+    if(plan){
+      if(!plan.tradeReady)reasons.push('no aggressor trade within 10s');
+      if(plan.fairErrors.length)reasons.push(...new Set(plan.fairErrors.map(e=>e.reason)));
+      else if(active.length&&!plan.fair.size)reasons.push('no fair values');
+      if(active.length&&!plan.eligible.length){
+        const stale=books.filter(b=>b.state!=='fresh');
+        if(stale.length)reasons.push(...stale.map(b=>b.state+' book: '+b.venue+':'+b.marketId));
+        else reasons.push('no eligible fresh market pairs');
+      }
+    }else reasons.push('waiting for quote planner');
+    return {reasons,oracle:this.oracle.diagnostics(now),aggressors,aggressorMaxAgeMs:10000,books,bookMaxAgeMs:this.profile.maxFeedAgeMs,
+      discoveredContracts:contracts.length,activeContracts:active.length,eligibleContracts:plan?.eligible.length??0,fairErrors:plan?.fairErrors??[]};
   }
   quotes(now:number,contracts:readonly CanonicalContract[],netYes:ReadonlyMap<string,QtyInt>,venueYes:ReadonlyMap<string,QtyInt>,freeRatio:ReadonlyMap<Venue,number>,halted:boolean){
     const plan=this.calculate(now,contracts);const wanted=this.strategy.quote({now,profile:this.profile,contracts:plan.eligible,books:this.books,fair:plan.fair,netYes,venueYes,freeRatio,halted:halted||!plan.ready}).filter(q=>!plan.throttled.has(q.contract.id+':'+q.side));
