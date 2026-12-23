@@ -32,13 +32,12 @@ export class MicrostructureReplay{
   step(event:ReplayEvent){
     this.advance(event.atMs);
     if(event.kind==="book"){this.markets.set(this.key(event.book.venue,event.book.marketId),event.book);return;}
-    // A touch or disappearing level never creates a fill. Only observed prints at the level consume FIFO.
-    const eligible=[...this.orders.values()].filter(o=>o.venue===event.venue&&o.marketId===event.marketId&&o.side===event.restingSide&&o.price===event.price&&o.queueAhead>=0);
+    // A strict trade-through consumes the entire resting order conservatively. At the limit, use FIFO.
+    const eligible=[...this.orders.values()].filter(o=>o.venue===event.venue&&o.marketId===event.marketId&&o.side===event.restingSide&&(o.side==="BID"?event.price<=o.price:event.price>=o.price)&&o.queueAhead>=0);
     for(const o of eligible){
-      const ahead=o.queueAhead;const available=Math.max(0,event.qty-ahead);o.queueAhead=qty(Math.max(0,ahead-event.qty));
+      const through=o.price!==event.price;const ahead=o.queueAhead;const available=through?o.remaining:Math.max(0,event.qty-ahead);o.queueAhead=qty(Math.max(0,ahead-event.qty));
       const filled=qty(Math.min(o.remaining,available));if(filled>0){o.remaining=qty(o.remaining-filled);this.fills.push({id:o.id,atMs:this.now,qty:filled,price:o.price});}
       if(o.remaining===0)this.orders.delete(o.id);
     }
   }
 }
-

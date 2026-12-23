@@ -8,7 +8,7 @@ export function kalshiPayload(q:Quote,group:string,now=Date.now()){
   if(snap(q.price,q.contract.ticks,q.side)!==q.price)throw new Error("unsnapped quote");
   const expiry=Math.floor((q.contract.windowEndMs-15_000)/1000);
   if(expiry*1000<=now)throw new Error("quote past expiry cutoff");
-  return {ticker:q.contract.marketId,client_order_id:q.clientId,side:q.side.toLowerCase(),count:formatQty(q.qty),price:formatPrice(q.price),time_in_force:"good_till_canceled",expiration_time:expiry,self_trade_prevention_type:"taker_at_cross",post_only:true,cancel_order_on_pause:true,order_group_id:group};
+  return {ticker:q.contract.marketId,client_order_id:q.clientId,side:q.side.toLowerCase(),count:formatQty(q.qty),price:formatPrice(q.price),time_in_force:"good_till_canceled",expiration_time:expiry,self_trade_prevention_type:"taker_at_cross",post_only:true,cancel_order_on_pause:true,order_group_id:group,exchange_index:-1};
 }
 export class KalshiExecutor {
   constructor(private readonly send:Sender,private readonly group:string){}
@@ -21,4 +21,3 @@ export class KalshiExecutor {
   createGroup(contractsLimit:OrderState["qty"]){return this.send("POST",GROUP+"/create",{contracts_limit_fp:formatQty(contractsLimit)});}
   emergencyHalt(){if(!this.group)throw new Error("missing order group");return this.send("PUT",GROUP+"/"+encodeURIComponent(this.group)+"/trigger",undefined,true);}
 }
-

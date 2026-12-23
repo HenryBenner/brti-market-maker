@@ -32,7 +32,7 @@ export function polyContract(raw:unknown,a:SettlementAttestation):CanonicalContr
   if(kind!=="RANGE"&&typeof terms.direction==='string'&&/(?:DOWN|BELOW|LESS_THAN|LESS_OR_EQUAL)$/.test(terms.direction))throw new Error('unsupported inverse YES direction');
   const getStrike=(field:string)=>strike(object(terms[field]).value);
   const step=parsePrice(decimal(m.orderPriceMinTickSize));if(step<=0)throw new Error("invalid tick size");
-  const min=price(Math.ceil(100/step)*step),max=price(Math.floor(9900/step)*step);
+  const min=price(step),max=price(Math.floor(9999/step)*step);
   const start=time(terms.windowStart),end=time(terms.windowEnd);
   // The public market schema may omit eventSlug. Group a verified BTC settlement window conservatively.
   const eventId=typeof m.eventSlug==='string'?m.eventSlug:typeof m.eventId==='string'?m.eventId:`BTC:${kind}:${start}:${end}`;
@@ -43,4 +43,3 @@ export function matchContracts(contracts:readonly CanonicalContract[]):{kalshi:C
   for(const c of contracts){if(!c.active||c.id!==canonicalKey(c))continue;const g=groups.get(c.id)??[];g.push(c);groups.set(c.id,g);}
   return [...groups.values()].filter(g=>g.length===2&&g[0].venue!==g[1].venue).map(g=>({kalshi:g.find(c=>c.venue==="kalshi")!,poly:g.find(c=>c.venue==="polymarket-us")!}));
 }
-

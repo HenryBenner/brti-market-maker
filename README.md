@@ -4,7 +4,7 @@ Node.js 22+ TypeScript market-making research system for Kalshi event contracts 
 
 ## Status
 
-The implementation includes a streaming paper runtime, gated live execution runtime, authenticated account and order adapters, automatically rolling market discovery, BRTI pricing, risk controls, and persistent accounting. The offline tests exercise these paths with simulated exchange responses. Real exchange credentials, live WebSocket messages, order placement, and cancellation have not yet been verified. The owner deferred the 48-hour soak duration; no timed soak or real trade was performed. Nothing runs live by default.
+The implementation includes a streaming paper runtime, gated live execution runtime, authenticated account and order adapters, automatically rolling market discovery, BRTI pricing, risk controls, and persistent accounting. The offline tests exercise these paths with simulated exchange responses. Real exchange credentials, live WebSocket messages, order placement, and cancellation have not yet been verified. A separate LIVE_VENUE_SCHEMA_VERIFIED=1 acknowledgement is required before live starts. The owner deferred the 48-hour soak duration; no timed soak or real trade was performed. Nothing runs live by default.
 
 ## Install and configure
 
@@ -18,7 +18,11 @@ Copy .env.example to .env. Use a dedicated, flat exchange account for eventual l
 
     npm run doctor
 
-Doctor is read-only. It checks REST balances, open-order and position calls, and the official Polymarket US SDK position bootstrap. It prints counts, not API keys or positions. It does not verify actual order writes or live WebSocket health.
+Doctor is read-only. It checks REST balances, open-order and position calls, and the official Polymarket US SDK position bootstrap. It prints counts, not API keys or positions. It does not verify actual order writes or live WebSocket health and explicitly reports orderWritesVerified=false. The Kalshi event-order V2 endpoint documents decimal-string count and price (not legacy count_fp or yes_price_dollars). Kalshi demo order-write testing is still required.
+
+## Pricing and US connectivity
+
+Coinbase and Kraken L2 are required; both Binance L2 and mandatory Binance aggressor readiness have been removed. Set AGGRESSOR_SOURCES to a comma-separated subset of coinbase,kraken,binance (default coinbase,kraken). An individual aggressor stream can reconnect without stopping healthy feeds; at least one selected source must have printed within 10 seconds. The BRTI oracle and contract attestations are BTC-only; feed builders accept other asset symbols but do not enable ETH/SOL settlement or trading. Spread settings KALSHI_K_VOL_INT, POLY_K_VOL_INT, KALSHI_TOX_BUFFER_INT, and POLY_TOX_BUFFER_INT are in 0.0001-dollar price units. Dynamic clips stay inside the profile bounds and depend on free capital, variance and inventory direction. Subpenny PolyUS prices are limited to discovered tick grids, not a fixed 1c-99c range. The one-hour surface fits a bounded two-piece Student-t scale/skew to fresh mids, with an oracle prior when data is insufficient; range quoting requires a fresh same-venue cross-strike discrepancy of at least 2c by default. These are research heuristics, not measured profitability.
 
 ## Market discovery
 
@@ -30,7 +34,7 @@ Supported profiles:
 
 - 15m-canary: 900-second UP_DOWN, exact canonical matches on both venues.
 - 1h-ladders: 3600-second ABOVE_BELOW, separately reviewed ladder markets.
-- 1h-ranges: 3600-second RANGE, review lower-inclusive/upper-exclusive rules and add rangeUpperExclusive: true.
+- 1h-ranges: 3600-second RANGE, review lower-inclusive/upper-exclusive rules and add rangeUpperExclusive: true. Add reviewed ABOVE_BELOW reference markets for both endpoints of each range in the same venue and settlement window. Reference strikes are subscribed but not quoted by this profile.
 
 The discovery adapter uses paginated Kalshi series and PolyUS market listings. Final eligibility uses the exact settlement window, strike, asset, index, reviewed rule text, tick grid, and active state, not the display title or expiration backstop. The PolyUS list request uses a 24-hour endDate search bound to limit broad pagination; adjust it if actual market fixtures have a longer backstop. POLY_DISCOVERY_CATEGORY optionally narrows the list using the exchange's documented category. No unreviewed or mismatched UP_DOWN contracts are quoted. Unknown/malformed metadata is rejected. PolyUS markets without event IDs are conservatively grouped by verified BTC kind and settlement window.
 
@@ -42,9 +46,9 @@ The discovery adapter uses paginated Kalshi series and PolyUS market listings. F
     npm run replay -- data/capture-YYYY-MM-DD.jsonl data/manifest.json
     npm start -- match data/manifest.json
 
-Streaming paper uses the same OMS, capital reservations, pricing planner, and risk gating as live. It discovers markets and renews subscriptions every 15 seconds, consumes public order books and trades, and simulates FIFO placement and cancellation. It has no exchange-write transport. It starts with $250 in simulated capital per venue, estimates Kalshi maker fees from each series, and waits for authoritative settlement results. PolyUS estimated maker fees are zero before rebates. No touch fills are assumed. Real data still requires credentials and applicable market/feed access.
+Streaming paper uses the same OMS, capital reservations, pricing planner, and risk gating as live. It discovers markets and renews subscriptions every 15 seconds, consumes public order books and trades, and simulates FIFO placement and cancellation. It has no exchange-write transport. It starts with $250 in simulated capital per venue, estimates Kalshi maker fees from each series, and waits for authoritative settlement results. PolyUS estimated maker fees are zero before rebates. No touch fills are assumed. A trade through an active limit fully fills it at its resting price as a conservative adverse-selection assumption, while same-price prints consume FIFO. Real data still requires credentials and applicable market/feed access.
 
-Record and soak are read-only. They use explicit comma-separated KALSHI_MARKET_TICKERS and POLYMARKET_MARKET_SLUGS and rotate public capture JSONL at 128 MiB with bounded archives. The capture includes books, trades, BRTI observations, spot L2 and Coinbase/Binance signed aggressor trades. Soak defaults to 48 hours. SOAK_HOURS can shorten the run but cannot report a 48-hour pass. The fixed-subscription recorder does not roll contracts; use streaming paper for rolling discovery. Private payloads and secrets are never captured.
+Record and soak are read-only. They use explicit comma-separated KALSHI_MARKET_TICKERS and POLYMARKET_MARKET_SLUGS and rotate public capture JSONL at 128 MiB with bounded archives. The capture includes books, trades, BRTI observations, spot L2 and Coinbase/Kraken signed aggressor trades (Binance is optional). Soak defaults to 48 hours. SOAK_HOURS can shorten the run but cannot report a 48-hour pass. The fixed-subscription recorder does not roll contracts; use streaming paper for rolling discovery. Private payloads and secrets are never captured.
 
 The replay manifest is an array containing venue, market (actual exchange metadata), windowSeconds (Kalshi), and attestation (oracle CF_BRTI_60S, tieToYes true, kind, reviewed source, rangeUpperExclusive true for ranges). Replay expects chronological JSONL. Older captures use L2 OFI as a fallback, while new captures contain signed trade flows.
 
@@ -54,6 +58,7 @@ Do not use live until doctor, actual market rule review, streaming paper, and ex
 
     LIVE_TRADING_ENABLED=I_ACCEPT_REAL_ORDER_RISK
     LIVE_DEDICATED_ACCOUNT=1
+    LIVE_VENUE_SCHEMA_VERIFIED=1
     LIVE_MAX_CAPITAL_USD=25
     LIVE_GROUP_LIMIT_CONTRACTS=10
 
@@ -61,7 +66,7 @@ The values above illustrate configuration, not a trading recommendation. Set the
 
     npm run live
 
-The code creates a dedicated Kalshi order group, uses post-only GTD limit orders, no taker fallback, and a 15-second pre-close expiry. PolyUS uses asynchronous V1 batches (single placement per request for unambiguous ID mapping). It requires private-stream bootstrap/acknowledgments before quotes, reserves capital before sending, reconciles fills with actual fee reports, never retries ambiguous placements, and holds reservations while cancellation is pending. It polls authoritative order, balance and position information. The cap is split evenly between the venues to bound collateral usage.
+The code creates a dedicated Kalshi order group, uses post-only GTD limit orders, no taker fallback, and a 15-second pre-close expiry. PolyUS uses asynchronous V1 batches, whose response IDs follow request order. Kalshi batch responses are correlated by client_order_id. Placements use batches of at most four; cancellations use batches of at most twenty. Private terminal updates release reservations, with REST fallback on request ambiguity and periodic reconciliation. Same-price Kalshi size reductions preserve queue priority and free only authoritatively removed quantity. Price changes and size increases use cancel/recreate. PolyUS V1 quantity is a documented numeric wire field, checked for fixed-point round-trip; money remains integer internally. It requires private-stream bootstrap/acknowledgments before quotes, reserves capital before sending, reconciles fills with actual fee reports, never retries ambiguous placements, and holds reservations while cancellation is pending. It polls authoritative order, balance and position information. The cap is split evenly between the venues to bound collateral usage.
 
 The runtime pauses when pricing/books/market discovery or account snapshots are stale, during maintenance, during gamma risk, or when toxicity blocks a side. Unexpected executions, unconfirmed state, private disconnects, account discrepancies, or accounting circuit breakers latch a halt. It cancels known orders, triggers the dedicated Kalshi group, and attempts to cancel managed PolyUS orders. An unconfirmed cancel is not proof that an order is gone. Check the exchange manually after a halt or crash.
 
@@ -72,7 +77,7 @@ Use Ctrl+C or SIGTERM for controlled shutdown. The runtime cancels and checks li
 - core: fixed-point order prices and quantities, exact microdollar accounting, typed events
 - venues: Ed25519 and Kalshi RSA-PSS signatures, canonical YES-book adapters, asynchronous post-only order routing, REST account snapshots and private order/fill feeds
 - pricing: BRTI 1/5 Hz, aligned 60-second TWAP variance collapse, Student-t fair values, constituent L2 and signed taker flows
-- risk: per-contract fair-value toxicity cooldown, maker-only quote cutoffs, inventory skew, split capital caps, conservative gross fill capital
+- risk: callback-driven fair-value and L2 OFI cancellation with side cooldown, maker-only quote cutoffs, inventory skew, split capital caps, conservative gross fill capital
 - markets/strategy: reviewed settlement convention matching, rollover, monotone ladder/range fair values
 - oms/accounting: single order registry, fill deduplication, uncertain-state halt, SQLite WAL, spread/fees/inventory P&L and 5s/30s markouts, final settlement and flat-account equity reconciliation
 - sim/app: FIFO replay, streaming paper using the live OMS, read-only credential doctor, gated live runtime
@@ -83,7 +88,7 @@ Use Ctrl+C or SIGTERM for controlled shutdown. The runtime cancels and checks li
 - Validate BRTI feed entitlements, 1 Hz alignment and 5 Hz timestamps, accurate exchange-specific rule text, market window mapping, and PolyUS settlement-price units. The system rejects unknown outcomes and does not synthesize live settlements.
 - Confirm fees/rebates, PolyUS private execution schema and position decimal fields, order-group behavior and cancellation latency in an appropriate test environment. Actual fills are the accounting source; delayed rebates, transfers, and funding require independent cash reconciliation. Flat-account equity discrepancies halt rather than silently attributing funding.
 - Validate discovery pagination and category/backstop filters on actual listings. Exact cross-venue pairs may not exist. Market eligibility is not assumed.
-- The cap and minimum-size quoting are conservative defaults. Calibrate half-spread, trading-flow sensitivity, inventory and volatility before capital use. No profitability claim is made.
+- The cap and dynamic clip sizing are conservative, uncalibrated defaults. Calibrate half-spread, trading-flow sensitivity, inventory and volatility before capital use. No profitability claim is made.
 - Recovery is deliberately fail-closed for a non-flat account. Full automatic journal recovery/adoption and backfilling missing private executions are not provided; the operator must resolve uncertain orders and positions before restart.
 - The legacy replay simulator makes conservative assumptions about FIFO and cancellation latency; it is not an exchange matching engine.
 
