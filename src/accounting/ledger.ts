@@ -39,6 +39,7 @@ export class Ledger{
     });
   }
   private position(venue:Venue,market:string){return this.db.prepare("SELECT net,mark FROM inventory WHERE venue=? AND market=?").get(venue,market) as {net:number;mark:number}|undefined;}
+  positions(){return this.db.prepare("SELECT venue,market,net,mark FROM inventory").all() as unknown as {venue:Venue;market:string;net:number;mark:number}[];}
   mark(venue:Venue,market:string,fair:PriceInt,now:number,id:string){
     const p=this.position(venue,market);if(!p)return;
     if(this.addPnl(id,now,"inventory_pnl",BigInt(p.net)*BigInt(fair-p.mark)))this.db.prepare("UPDATE inventory SET mark=? WHERE venue=? AND market=?").run(fair,venue,market);

@@ -3,7 +3,7 @@ import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,decimal,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { PolyClient } from "./client.js";
 export function parsePolyPosition(raw:unknown,marketId?:string):Position{
-  const p=object(raw);return {marketId:marketId??string(p.marketSlug),netYes:parseQty(decimal(p.netPositionDecimal)),available:parseQty(decimal(p.qtyAvailableDecimal))};
+  const p=object(raw);return {marketId:marketId??string(p.marketSlug),netYes:parseQty(decimal(p.netPositionDecimal??p.netPosition)),available:parseQty(decimal(p.qtyAvailableDecimal??p.qtyAvailable))};
 }
 export function parsePositionSnapshot(raw:unknown):Position[]{
   const positions=object(raw).positions;

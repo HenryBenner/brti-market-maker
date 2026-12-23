@@ -7,6 +7,8 @@ export class OrderRegistry{
   constructor(private readonly persist:(state:OrderState)=>void=()=>{}){}
   private save(o:OrderState){this.persist({...o});this.orders.set(o.clientId,o);}
   get active(){return [...this.orders.values()].filter(o=>!terminal.has(o.status)).map(o=>({...o}));}
+  get all(){return [...this.orders.values()].map(o=>({...o}));}
+  byExchange(venue:Venue,id:string){const client=this.byVenue.get(venue+":"+id);return client?this.get(client):undefined;}
   get(id:string){const x=this.orders.get(id);return x?{...x}:undefined;}
   submit(quotes:readonly Quote[],now:number){
     assertNonCrossing([...this.active,...quotes]);for(const q of quotes)if(this.orders.has(q.clientId))throw new Error("duplicate order");

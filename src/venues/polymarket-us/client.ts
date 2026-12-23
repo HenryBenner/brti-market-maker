@@ -1,5 +1,5 @@
 import { PolyAuth } from "./auth.js";
-import { requestJson,TokenBucket } from "../common.js";
+import { requestJson,TokenBucket,object,string } from "../common.js";
 interface PortfolioSDK { portfolio:{positions:()=>Promise<unknown>} }
 export class PolyClient{
   private readonly rate=new TokenBucket(20,40,10);
@@ -19,7 +19,10 @@ export class PolyClient{
     const packageName="polymarket-us";
     const {PolymarketUS}=await import(packageName) as {PolymarketUS:new (opts:{keyId:string;secretKey:string})=>PortfolioSDK};
     const sdk=new PolymarketUS({keyId:this.keyId,secretKey:this.secretKey});
-    return sdk.portfolio.positions();
+    const first=object(await sdk.portfolio.positions());if(first.eof===true||(!first.nextCursor&&first.eof!==false))return first;
+    const positions={...object(first.positions)},seen=new Set<string>();let cursor=string(first.nextCursor);
+    for(let i=0;i<100;i++){if(seen.has(cursor))throw new Error('SDK position pagination repeated');seen.add(cursor);const next=object(await this.request('GET','/v1/portfolio/positions?limit=100&cursor='+encodeURIComponent(cursor)));Object.assign(positions,object(next.positions));if(next.eof===true||(!next.nextCursor&&next.eof!==false))return {positions,eof:true};cursor=string(next.nextCursor);}
+    throw new Error('SDK position pagination incomplete');
   }
 }
 

@@ -1,0 +1,16 @@
+[
+  {
+    "venue": "kalshi",
+    "prefix": "KXBTC15M-",
+    "windowSeconds": 900,
+    "ruleContains": "REPLACE_WITH_EXACT_REVIEWED_RULE_TEXT",
+    "attestation": {"oracle":"CF_BRTI_60S","tieToYes":true,"kind":"UP_DOWN","source":"REPLACE_WITH_REVIEWED_RULE_URL"}
+  },
+  {
+    "venue": "polymarket-us",
+    "prefix": "REPLACE_WITH_VERIFIED_BTC_15M_SLUG_PREFIX",
+    "windowSeconds": 900,
+    "ruleContains": "REPLACE_WITH_EXACT_REVIEWED_RULE_TEXT",
+    "attestation": {"oracle":"CF_BRTI_60S","tieToYes":true,"kind":"UP_DOWN","source":"REPLACE_WITH_REVIEWED_RULE_URL"}
+  }
+]

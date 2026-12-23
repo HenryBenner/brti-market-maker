@@ -1,0 +1,52 @@
+import type {MarketProfile} from '../config/profiles.js';
+import {price,type QtyInt} from '../core/fixed-point.js';
+import type {BookSnapshot,CanonicalContract,Quote,Side,Venue} from '../core/types.js';
+import {OracleState,type BrtiTick,type SpotTick} from '../pricing/brti-oracle-feed.js';
+import type {SpotTrade} from '../pricing/aggressor-flow.js';
+import {digitalFair} from '../pricing/twap-digital-model.js';
+import {FlowZScore} from '../risk/toxicity-guard.js';
+import {CrossVenueMM} from '../strategy/cross-venue-mm.js';
+import {StructuralLadderQuoter,structuralSurface} from '../strategy/structural-ladder-quoter.js';
+import {marketKey,type IQuotingStrategy} from '../strategy/interface.js';
+
+/** Fair marks, fresh-book gating and per-contract toxicity cooldowns shared by streaming runtimes. */
+export class QuotePlanner{
+  readonly oracle=new OracleState();readonly books=new Map<string,BookSnapshot>();
+  private readonly flow=new Map([['coinbase',new FlowZScore()],['binance',new FlowZScore()]]);private readonly tradeSeen=new Map<string,number>();
+  private readonly depletion=new Map<string,number>();private readonly marks=new Map<string,{at:number;probability:number}[]>();private readonly blocked=new Map<string,number>();
+  private readonly strategy:IQuotingStrategy;
+  constructor(readonly profile:MarketProfile){this.strategy=profile.kinds.includes('UP_DOWN')?new CrossVenueMM():new StructuralLadderQuoter();}
+  brti(t:BrtiTick){this.oracle.ingestBrti(t);}
+  spot(t:SpotTick){this.oracle.ingestSpot(t);if(t.depleted)this.depletion.set(t.source,t.atMs);}
+  trade(t:SpotTrade){this.tradeSeen.set(t.source,t.atMs);this.flow.get(t.source)!.update(t.atMs,t.signedFlow);}
+  book(b:BookSnapshot){this.books.set(marketKey(b.venue,b.marketId),b);}
+  resetBooks(){this.books.clear();}
+  calculate(now:number,contracts:readonly CanonicalContract[]){
+    const active=contracts.filter(c=>c.windowStartMs<=now&&c.windowEndMs>now),groups=new Map<number,CanonicalContract[]>(),fair=new Map<string,{probability:number;varianceSeconds:number}>();
+    for(const c of active){const group=groups.get(c.windowEndMs)??[];group.push(c);groups.set(c.windowEndMs,group);}
+    const flows=[...this.flow].map(([source,f])=>({z:f.update(now,0),depleted:now-(this.depletion.get(source)??-Infinity)<=500}));
+    let healthy=true;
+    for(const [end,cs] of groups){
+      try{const input={...this.oracle.snapshot(now,end),tau:(end-now)/1000,df:this.profile.quantileDf};
+        if(cs[0].kind==='UP_DOWN'){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
+        else for(const [id,v] of structuralSurface(cs,input))fair.set(id,v);
+      }catch{healthy=false;}
+    }
+    const throttled=new Set<string>();
+    for(const [id,f] of fair){const history=(this.marks.get(id)??[]).filter(x=>now-x.at<=1000),prior=history.find(x=>now-x.at>=250);history.push({at:now,probability:f.probability});this.marks.set(id,history);
+      const sides=new Set<Side>();if(prior&&Math.abs(f.probability-prior.probability)>0.6*this.profile.minHalfSpreadInt/10000)sides.add(f.probability>prior.probability?'ASK':'BID');
+      for(const x of flows)if(x.depleted&&Math.abs(x.z)>3)sides.add(x.z>0?'ASK':'BID');
+      for(const side of sides)this.blocked.set(id+':'+side,now+1000);
+      for(const side of ['BID','ASK'] as const)if((this.blocked.get(id+':'+side)??0)>now)throttled.add(id+':'+side);
+    }
+    // Do not use one venue's stale book to continue cross-venue quoting.
+    const bookFresh=(c:CanonicalContract)=>now-(this.books.get(marketKey(c.venue,c.marketId))?.atMs??-Infinity)<=this.profile.maxFeedAgeMs;
+    const eligible=active.filter(c=>bookFresh(c)&&(!this.profile.kinds.includes('UP_DOWN')||active.filter(x=>x.id===c.id).every(bookFresh)));
+    const tradeReady=['coinbase','binance'].every(s=>now-(this.tradeSeen.get(s)??-Infinity)<10000);
+    return {fair,eligible,throttled,ready:healthy&&tradeReady&&fair.size>0};
+  }
+  quotes(now:number,contracts:readonly CanonicalContract[],netYes:ReadonlyMap<string,QtyInt>,venueYes:ReadonlyMap<string,QtyInt>,freeRatio:ReadonlyMap<Venue,number>,halted:boolean){
+    const plan=this.calculate(now,contracts);const wanted=this.strategy.quote({now,profile:this.profile,contracts:plan.eligible,books:this.books,fair:plan.fair,netYes,venueYes,freeRatio,halted:halted||!plan.ready}).filter(q=>!plan.throttled.has(q.contract.id+':'+q.side));
+    return {...plan,wanted};
+  }
+}

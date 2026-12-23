@@ -16,6 +16,7 @@ import {PolyPrivateStream} from "../venues/polymarket-us/private-stream.js";
 import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {object,decimal,string} from "../venues/common.js";
 import {openBrti,openSpotStreams,OracleState,type BrtiTick,type SpotTick} from "../pricing/brti-oracle-feed.js";
+import {openAggressorStreams,type SpotTrade} from "../pricing/aggressor-flow.js";
 import {digitalFair} from "../pricing/twap-digital-model.js";
 import {ToxicityGuard,FlowZScore} from "../risk/toxicity-guard.js";
 import {CapitalAllocator} from "../risk/capital-allocator.js";
@@ -28,7 +29,7 @@ import {marketKey,type IQuotingStrategy} from "../strategy/interface.js";
 import {kalshiContract,polyContract,matchContracts,type SettlementAttestation} from "../markets/contract-matcher.js";
 import {appendRotatingJsonLine} from "../utils/rotating-jsonl.js";
 
-export type CaptureEvent=ReplayEvent|{kind:"brti";atMs:number;tick:BrtiTick}|{kind:"spot";atMs:number;tick:SpotTick}|{kind:"disconnect";atMs:number;reason:string};
+export type CaptureEvent=ReplayEvent|{kind:"brti";atMs:number;tick:BrtiTick}|{kind:"spot";atMs:number;tick:SpotTick}|{kind:"spotTrade";atMs:number;trade:SpotTrade}|{kind:"disconnect";atMs:number;reason:string};
 const DATA=process.env.DATA_DIR??"data";
 const stringify=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==="bigint"?x.toString():x);
 function list(name:string){const xs=(process.env[name]??"").split(",").map(s=>s.trim()).filter(Boolean);if(!xs.length)throw new Error(name+" is required");return xs;}
@@ -93,12 +94,13 @@ async function record(soak:boolean){
     privateStream=new PolyPrivateStream(poly,()=>{if(check())bump("poly-private",Date.now());},disconnect);sockets.push(privateStream.connect());
     sockets.push(openBrti(brtiAuth,(tick,raw)=>{if(!check())return;bump("brti-"+tick.hz,tick.receivedMs);write({kind:"brti",atMs:tick.receivedMs,tick},raw);},disconnect));
     sockets.push(...openSpotStreams((tick,raw)=>{if(!check())return;bump(tick.source,tick.atMs);write({kind:"spot",atMs:tick.atMs,tick},raw);},disconnect));
+    sockets.push(...openAggressorStreams((trade,raw)=>{if(!check())return;bump(trade.source+"-aggressor",trade.atMs);write({kind:"spotTrade",atMs:trade.atMs,trade},raw);},disconnect));
   }
   let resolve!:()=>void;const done=new Promise<void>(r=>{resolve=r;});
   function stop(reason:string){
     if(stopping)return;const privateReady=privateStream?.ready??false;stopping=true;generation++;clearTimeout(reconnectTimer);clearTimeout(deadline);clearInterval(heartbeat);privateStream?.close();for(const ws of sockets)ws.close();
     void writeQueue.then(()=>{
-      const required=["kalshi","polymarket-us","brti-1","brti-5","coinbase","kraken","binance"];
+      const required=["kalshi","polymarket-us","brti-1","brti-5","coinbase","kraken","binance","coinbase-aggressor","binance-aggressor"];
       const duration=Date.now()-started;
       const fresh=required.every(k=>Date.now()-(last.get(k)??0)<60_000);
       const report={reason,started,durationMs:duration,failures,counts:Object.fromEntries(counts),privateReady,passed:soak&&reason==="soak duration ended"&&duration>=48*3600_000&&failures===0&&fresh&&privateReady&&required.every(k=>(counts.get(k)??0)>0)};
@@ -116,7 +118,7 @@ async function record(soak:boolean){
 }
 export class PaperEngine{
   readonly sim=new MicrostructureReplay();
-  private readonly oracle=new OracleState();private readonly flow=new FlowZScore();
+  private readonly oracle=new OracleState();private readonly flow=new FlowZScore();private readonly tradeFlow=new Map([['coinbase',new FlowZScore()],['binance',new FlowZScore()]]);private actualFlow=false;
   private readonly books=new Map<string,BookSnapshot>();private readonly quotes=new Map<string,Quote>();
   private readonly net=new Map<string,QtyInt>();private readonly venueNet=new Map<string,QtyInt>();
   private readonly registry:OrderRegistry;
@@ -138,7 +140,8 @@ export class PaperEngine{
     if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);if(e.tick.hz===5)this.guard.touch("brti",now);}
     if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.guard.touch(e.tick.source,now);}
     let latestZ=0;
-    if(e.kind==="spot"&&e.tick.source!=="kraken")latestZ=this.flow.update(now,e.tick.signedFlow);
+    if(e.kind==='spotTrade'){this.actualFlow=true;latestZ=this.tradeFlow.get(e.trade.source)!.update(now,e.trade.signedFlow);}
+    if(e.kind==="spot"&&e.tick.source!=="kraken"){if(!this.actualFlow)latestZ=this.flow.update(now,e.tick.signedFlow);else latestZ=this.tradeFlow.get(e.tick.source)!.update(now,0);}
     if(e.kind==="book"){this.books.set(marketKey(e.book.venue,e.book.marketId),e.book);this.guard.touch(e.book.venue,now);}
     const required=["brti","coinbase","kraken","binance","kalshi","polymarket-us"];
     if(this.started)this.guard.watchdog(now,required);
@@ -152,7 +155,7 @@ export class PaperEngine{
       else for(const [id,f] of structuralSurface(cs,input))fair.set(id,f);
     }catch{if(this.started)this.guard.halt("pricing feed or window invalid");}}
     if(fair.size){this.started=true;this.fair=fair;}
-    for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;this.guard.inspect(now,f.probability,(c.windowEndMs-now)/1000,latestZ,e.kind==="spot"&&e.tick.depleted);}
+    for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;this.guard.inspect(now,f.probability,(c.windowEndMs-now)/1000,latestZ,e.kind==="spot"&&e.tick.depleted,c.id);}
     if(polyMaintenance(now))this.guard.halt("PolyUS maintenance");
     await Promise.resolve();
     // Market events advance the historical matching engine. Oracle updates do not manufacture trades.
@@ -205,8 +208,8 @@ async function main(){
   if(command==="record"||command==="soak"){await record(command==="soak");return;}
   if(command==="replay"&&first&&second){await replay(first,second);return;}
   if(command==="match"&&first){console.log(stringify(matchContracts(loadManifest(first))));return;}
-  if(command==="live")throw new Error("Live execution disabled: venue integration is unverified");
-  console.log("BRTI market maker | READ-ONLY / PAPER\nCommands: record, soak, replay <capture.jsonl> <manifest.json>, match <manifest.json>\nNo live orders are submitted.");
+  if(command==="doctor"||command==="scan"||command==="paper"||command==="live"){const {doctor,scan,runStreaming}=await import("./streaming-runtime.js");if(command==="doctor")await doctor();else if(command==='scan')await scan();else await runStreaming(command==="live");return;}
+  console.log("BRTI market maker\nCommands: doctor, scan (read-only), paper (streaming), record, soak, replay <capture.jsonl> <manifest.json>, match <manifest.json>, live (explicit opt-in)\nLive execution is disabled by default.");
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)void main().catch(e=>{console.error(e instanceof Error?e.message:"runtime error");process.exitCode=1;});
 

@@ -29,10 +29,14 @@ export function polyContract(raw:unknown,a:SettlementAttestation):CanonicalContr
   const m=object(object(raw).market??raw),terms=object(m.assetPriceTerms),asset=object(terms.asset),kind=a.kind;verify(a,kind);
   if(string(asset.symbol).toUpperCase()!=="BTC"||!["BRTI","CF_BRTI"].includes(string(terms.indexSymbol).toUpperCase()))throw new Error("not a BRTI BTC contract");
   const marketType=string(terms.marketType);if(marketType!==kind&&marketType!=="ASSET_PRICE_MARKET_TYPE_"+kind)throw new Error("asset terms kind mismatch");
+  if(kind!=="RANGE"&&typeof terms.direction==='string'&&/(?:DOWN|BELOW|LESS_THAN|LESS_OR_EQUAL)$/.test(terms.direction))throw new Error('unsupported inverse YES direction');
   const getStrike=(field:string)=>strike(object(terms[field]).value);
   const step=parsePrice(decimal(m.orderPriceMinTickSize));if(step<=0)throw new Error("invalid tick size");
   const min=price(Math.ceil(100/step)*step),max=price(Math.floor(9900/step)*step);
-  return finalize({venue:"polymarket-us",marketId:string(m.slug),eventId:string(m.eventSlug??m.eventId),asset:"BTC",kind,windowStartMs:time(terms.windowStart),windowEndMs:time(terms.windowEnd),strike:getStrike(kind==="UP_DOWN"?"priceToBeat":kind==="RANGE"?"rangeLower":"strike"),upperStrike:kind==="RANGE"?getStrike("rangeUpper"):undefined,oracle:a.oracle,tieToYes:a.tieToYes,ticks:[{start:min,end:max,step}],minimumQty:parseQty(decimal(m.minimumTradeQty)),active:m.active===true&&m.closed!==true});
+  const start=time(terms.windowStart),end=time(terms.windowEnd);
+  // The public market schema may omit eventSlug. Group a verified BTC settlement window conservatively.
+  const eventId=typeof m.eventSlug==='string'?m.eventSlug:typeof m.eventId==='string'?m.eventId:`BTC:${kind}:${start}:${end}`;
+  return finalize({venue:"polymarket-us",marketId:string(m.slug),eventId,asset:"BTC",kind,windowStartMs:start,windowEndMs:end,strike:getStrike(kind==="UP_DOWN"?"priceToBeat":kind==="RANGE"?"rangeLower":"strike"),upperStrike:kind==="RANGE"?getStrike("rangeUpper"):undefined,oracle:a.oracle,tieToYes:a.tieToYes,ticks:[{start:min,end:max,step}],minimumQty:parseQty(decimal(m.minimumTradeQty)),active:m.active===true&&m.closed!==true&&m.tradable!==false});
 }
 export function matchContracts(contracts:readonly CanonicalContract[]):{kalshi:CanonicalContract;poly:CanonicalContract}[]{
   const groups=new Map<string,CanonicalContract[]>();

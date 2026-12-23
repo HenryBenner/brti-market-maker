@@ -16,8 +16,8 @@ export class MicrostructureReplay{
   get open(){return [...this.orders.values()].map(o=>({...o}));}
   get nowMs(){return this.now;}
   private key(venue:Venue,id:string){return venue+":"+id;}
-  step(event:ReplayEvent){
-    if(event.atMs<this.now)throw new Error("out of order replay event");this.now=event.atMs;
+  advance(atMs:number){
+    if(atMs<this.now)throw new Error("out of order replay event");this.now=atMs;
     for(const [id,o] of this.orders){if(o.cancelAt!==undefined&&o.cancelAt<=this.now){this.orders.delete(id);continue;}
       if(o.activeAt<=this.now&&o.queueAhead<0){
         const b=this.markets.get(this.key(o.venue,o.marketId));if(!b){this.orders.delete(id);continue;}
@@ -28,6 +28,9 @@ export class MicrostructureReplay{
         o.queueAhead=qty(visible+own);
       }
     }
+  }
+  step(event:ReplayEvent){
+    this.advance(event.atMs);
     if(event.kind==="book"){this.markets.set(this.key(event.book.venue,event.book.marketId),event.book);return;}
     // A touch or disappearing level never creates a fill. Only observed prints at the level consume FIFO.
     const eligible=[...this.orders.values()].filter(o=>o.venue===event.venue&&o.marketId===event.marketId&&o.side===event.restingSide&&o.price===event.price&&o.queueAhead>=0);
