@@ -239,7 +239,25 @@ export class LiveManager{
   async reconcile(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>){
     if(!this.armed)return false;
     try{
-      await Promise.all(this.registry.active.filter(o=>o.venueOrderId&&(o.status==='PENDING'||o.status==='CANCEL_PENDING'||this.reducing.has(o.clientId)||this.ahead.has(this.key(o.contract.venue,o.venueOrderId)))).map(async o=>this.onOrder(await this.inspectOrder(o))));
+      const deferred=new Set<string>();
+      const inspect=async(o:OrderState)=>{
+        const key=this.key(o.contract.venue,o.venueOrderId!);
+        if(deferred.has(key))return;
+        let observation:OrderObservation;
+        try{observation=await this.inspectOrder(o);}
+        catch(e){
+          const detail=errorDetails(e),ageMs=o.createdMs===undefined?NaN:this.now()-o.createdMs;
+          // Only the fresh Kalshi order-status read can lag. Never infer cancellation or absence,
+          // and never let a not_found code override a different explicit HTTP status.
+          const notFound=detail.status===404||(detail.status===undefined&&detail.code==='not_found');
+          if(o.contract.venue!=='kalshi'||!(ageMs>=0&&ageMs<5000)||!notFound)throw e;
+          deferred.add(key);
+          this.report('Deferring Kalshi order-status 404 during async read lag '+JSON.stringify({orderId:o.venueOrderId,market:o.contract.marketId,ageMs,...detail}));
+          return;
+        }
+        this.onOrder(observation);
+      };
+      await Promise.all(this.registry.active.filter(o=>o.venueOrderId&&(o.status==='PENDING'||o.status==='CANCEL_PENDING'||this.reducing.has(o.clientId)||this.ahead.has(this.key(o.contract.venue,o.venueOrderId)))).map(inspect));
       const overdue=this.registry.active.filter(o=>o.status==='CANCEL_PENDING'&&this.cancelSent.has(o.clientId)&&this.now()-this.cancelSent.get(o.clientId)!>7000);
       if(overdue.length){if(!this.maintenancePending())throw new Error('cancellation still unconfirmed');for(const o of overdue)this.cancelSent.delete(o.clientId);}
       if([...this.reducing.values()].some(x=>this.now()-x.since>7000))throw new Error('reduction still unconfirmed');
@@ -248,7 +266,7 @@ export class LiveManager{
       for(const a of accounts){
         this.capital.updateBalance(a.venue,a.total,a.free);
         for(const obs of a.orders){if(!this.registry.byExchange(a.venue,obs.id)&&!this.placing.has(a.venue)){if(this.halted&&this.known.has(marketKey(a.venue,obs.marketId)))await this.transport.cancel(a.venue,obs.id,obs.marketId);else throw new Error('external or ambiguous resting order '+a.venue+':'+obs.marketId);}else this.onOrder(obs);}
-        for(const o of this.registry.active.filter(o=>o.contract.venue===a.venue&&o.venueOrderId&&o.status!=='PENDING'&&!a.orders.some(x=>x.id===o.venueOrderId)))this.onOrder(await this.inspectOrder(o));
+        for(const o of this.registry.active.filter(o=>o.contract.venue===a.venue&&o.venueOrderId&&o.status!=='PENDING'&&!a.orders.some(x=>x.id===o.venueOrderId)))await inspect(o);
         if(before!==after||this.placing.has(a.venue))continue;
         if(resolveSettlement)for(const c of this.contracts.filter(c=>c.venue===a.venue&&c.windowEndMs<=this.now()&&this.hasExposure(c))){
           if(!a.positions.some(p=>p.marketId===c.marketId&&p.netYes!==0)){const outcome=await resolveSettlement(c);if(outcome!==undefined)this.settle(c,outcome);}
@@ -264,7 +282,7 @@ export class LiveManager{
       }
       const breaker=this.ledger.circuitBreaker(Math.max(0,this.now()-3600000));
       if(breaker.length)throw new Error('accounting circuit breaker: '+breaker.join(', '));
-      return !this.halted&&(!this.maintenancePending()||(!this.submitting&&before===after&&this.registry.active.length===0&&accounts.every(a=>a.orders.length===0)));
+      return deferred.size===0&&!this.halted&&(!this.maintenancePending()||(!this.submitting&&before===after&&this.registry.active.length===0&&accounts.every(a=>a.orders.length===0)));
     }catch(e){this.report('Account reconciliation failed '+JSON.stringify(errorDetails(e)));if(!this.deferMaintenanceRead(e))this.halt(errorDetails(e).message);return false;}
   }
   settle(c:CanonicalContract,yes:boolean){
