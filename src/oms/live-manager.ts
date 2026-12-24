@@ -247,12 +247,12 @@ export class LiveManager{
         try{observation=await this.inspectOrder(o);}
         catch(e){
           const detail=errorDetails(e),ageMs=o.createdMs===undefined?NaN:this.now()-o.createdMs;
-          // Only the fresh Kalshi order-status read can lag. Never infer cancellation or absence,
+          // Fresh Kalshi and PolyUS order-status reads can lag. Never infer cancellation or absence,
           // and never let a not_found code override a different explicit HTTP status.
           const notFound=detail.status===404||(detail.status===undefined&&detail.code==='not_found');
-          if(o.contract.venue!=='kalshi'||!(ageMs>=0&&ageMs<5000)||!notFound)throw e;
+          if((o.contract.venue!=='kalshi'&&o.contract.venue!=='polymarket-us')||!(ageMs>=0&&ageMs<5000)||!notFound)throw e;
           deferred.add(key);
-          this.report('Deferring Kalshi order-status 404 during async read lag '+JSON.stringify({orderId:o.venueOrderId,market:o.contract.marketId,ageMs,...detail}));
+          this.report('Deferring order-status 404 during async read lag '+JSON.stringify({...detail,venue:o.contract.venue,orderId:o.venueOrderId,market:o.contract.marketId,ageMs}));
           return;
         }
         this.onOrder(observation);

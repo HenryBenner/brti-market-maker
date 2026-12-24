@@ -9,49 +9,58 @@ import type {AccountSnapshot,OrderObservation} from '../src/venues/account.js';
 import {quote} from './helpers.js';
 
 const flat:AccountSnapshot[]=(['kalshi','polymarket-us'] as const).map(venue=>({venue,total:250000000n,free:250000000n,orders:[],positions:[]}));
-const missing=()=>new HttpError(404,'GET','/trade-api/v2/portfolio/orders/oid',undefined,'not_found');
+const missing=(venue:Venue='kalshi')=>venue==='kalshi'?new HttpError(404,'GET','/trade-api/v2/portfolio/orders/oid',undefined,'not_found'):new HttpError(404,'GET','/v1/order/oid',undefined,undefined,undefined,'Order not found');
 function harness(venue:Venue='kalshi'){
   const ledger=new Ledger(':memory:'),q=quote(venue),logs:string[]=[];
   let now=1000,reads=0,emergencies=0;
   const obs:OrderObservation={venue,id:'oid',clientId:q.clientId,marketId:q.contract.marketId,status:'RESTING',filled:qty(0),remaining:q.qty};
-  let readError:unknown=missing();
+  let readError:unknown=missing(venue);
   const transport:LiveTransport={place:async()=>obs.id,cancel:async()=>{},deferCancelConfirmation:true,inspect:async()=>{reads++;if(readError!==undefined)throw readError;return {...obs};},emergency:async()=>{emergencies++;},accounts:async()=>flat};
   const manager=new LiveManager(transport,ledger,500000000n,()=>now,s=>logs.push(s));manager.bootstrap(flat);manager.track([q.contract]);
   return {ledger,manager,transport,q,obs,logs,age:(ms:number)=>{now=1000+ms;},error:(e:unknown)=>{readError=e;},counts:()=>({reads,emergencies})};
 }
-test('fresh Kalshi RESTING order missing from snapshot defers and verifies next tick',async t=>{
-  const h=harness();t.after(()=>h.ledger.close());
+for(const venue of ['kalshi','polymarket-us'] as const){
+test('fresh '+venue+' RESTING order missing from snapshot defers and verifies next tick',async t=>{
+  const h=harness(venue);t.after(()=>h.ledger.close());
   await h.manager.quote([h.q],()=>true);h.manager.onOrder(h.obs);
-  const reserved=h.manager.capital.available('kalshi');h.age(400);
+  const reserved=h.manager.capital.available(venue);h.age(400);
   assert.equal(await h.manager.reconcile(),false);
   assert(!h.manager.halted);assert.equal(h.manager.registry.get(h.q.clientId)?.status,'RESTING');
-  assert.equal(h.manager.capital.available('kalshi'),reserved);assert.equal(h.counts().emergencies,0);
-  assert(h.logs.some(s=>s.includes('Deferring Kalshi order-status 404')&&s.includes('"ageMs":400')&&s.includes('"orderId":"oid"')));
+  assert.equal(h.manager.capital.available(venue),reserved);assert.equal(h.counts().emergencies,0);
+  assert(h.logs.some(s=>s.includes('Deferring order-status 404')&&s.includes('"venue":"'+venue+'"')&&s.includes('"market":"'+h.q.contract.marketId+'"')&&s.includes('"ageMs":400')&&s.includes('"orderId":"oid"')&&s.includes('"status":404')));
   h.age(5400);h.error(undefined);
+  if(venue==='polymarket-us'){h.obs.status='CANCELED';h.obs.remaining=qty(0);}
   assert.equal(await h.manager.reconcile(),true);assert.equal(h.counts().reads,2);assert(!h.manager.halted);
+  assert.equal(h.manager.registry.get(h.q.clientId)?.status,venue==='polymarket-us'?'CANCELED':'RESTING');
+  if(venue==='polymarket-us')assert(h.manager.capital.available(venue)>reserved);
 });
 for(const status of ['PENDING','CANCEL_PENDING'] as const){
-  test('fresh Kalshi '+status+' order defers one tick without releasing capital',async t=>{
-    const h=harness();t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);
+  test('fresh '+venue+' '+status+' order defers one tick without releasing capital',async t=>{
+    const h=harness(venue);t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);
     if(status==='CANCEL_PENDING'){h.manager.onOrder(h.obs);await h.manager.quote([],()=>true);}
-    h.age(400);const reserved=h.manager.capital.available('kalshi');
+    h.age(400);const reserved=h.manager.capital.available(venue);
     assert.equal(await h.manager.reconcile(),false);assert(!h.manager.halted);
-    assert.equal(h.manager.registry.get(h.q.clientId)?.status,status);assert.equal(h.manager.capital.available('kalshi'),reserved);
+    assert.equal(h.manager.registry.get(h.q.clientId)?.status,status);assert.equal(h.manager.capital.available(venue),reserved);
     assert.equal(h.counts().reads,1,'deferred order must not be inspected twice on the same tick');
     h.age(5400);h.error(undefined);
     if(status==='CANCEL_PENDING'){h.obs.status='CANCELED';h.obs.remaining=qty(0);}
     assert.equal(await h.manager.reconcile(),true);assert(!h.manager.halted);
   });
 }
-test('code-only not_found is deferred; an explicit non-404 status takes precedence',async t=>{
-  const h=harness();t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.age(400);
+test(venue+' code-only not_found is deferred; an explicit non-404 status takes precedence',async t=>{
+  const h=harness(venue);t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.age(400);
   h.error(Object.assign(new Error('not found'),{code:'not_found'}));
   assert.equal(await h.manager.reconcile(),false);assert(!h.manager.halted);
   h.error(new HttpError(500,'GET','/order',undefined,'not_found'));
   assert.equal(await h.manager.reconcile(),false);await h.manager.waitEmergency();assert(h.manager.halted);
 });
+}
 for(const [venue,age,error] of [
-  ['kalshi',5000,missing()],['kalshi',5400,missing()],['polymarket-us',400,missing()],
+  ['kalshi',5000,missing()],['kalshi',5400,missing()],
+  ['polymarket-us',5000,missing('polymarket-us')],['polymarket-us',5400,missing('polymarket-us')],
+  ['polymarket-us',-1,missing('polymarket-us')],['polymarket-us',NaN,missing('polymarket-us')],
+  ['polymarket-us',400,new HttpError(500,'GET','/v1/order/oid')],['polymarket-us',400,new HttpError(429,'GET','/v1/order/oid')],
+  ['polymarket-us',400,new HttpError(401,'GET','/v1/order/oid')],['polymarket-us',400,new Error('network timeout')],
   ['kalshi',400,new HttpError(500,'GET','/order')],['kalshi',400,new HttpError(429,'GET','/order')],
   ['kalshi',400,new HttpError(401,'GET','/order')],['kalshi',400,new Error('network timeout')]
 ] as const){
@@ -60,8 +69,8 @@ for(const [venue,age,error] of [
     assert.equal(await h.manager.reconcile(),false);await h.manager.waitEmergency();assert(h.manager.halted);assert.equal(h.counts().emergencies,1);
   });
 }
-test('repeated 404 at next tick is no longer deferred',async t=>{
-  const h=harness();t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.age(400);
+for(const venue of ['kalshi','polymarket-us'] as const)test(venue+' repeated 404 at next tick is no longer deferred',async t=>{
+  const h=harness(venue);t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.age(400);
   assert.equal(await h.manager.reconcile(),false);assert(!h.manager.halted);
   h.age(5400);assert.equal(await h.manager.reconcile(),false);await h.manager.waitEmergency();assert(h.manager.halted);
 });
