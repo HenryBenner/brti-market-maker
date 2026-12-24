@@ -39,7 +39,7 @@ export class PolyPrivateStream{
   private bootstrapped=false;private ordersReady=false;private balanceReady=false;private generation=0;
   private positions=new Map<string,Position>();
   private queued:Record<string,unknown>[]=[];
-  constructor(private readonly client:Pick<PolyClient,"positions"|"auth">,private readonly onFrame:(frame:Record<string,unknown>)=>void,private readonly onDisconnect:(s:string)=>void,private readonly factory:SocketFactory=nativeSocket){}
+  constructor(private readonly client:Pick<PolyClient,"positions"|"auth"|"request">,private readonly onFrame:(frame:Record<string,unknown>)=>void,private readonly onDisconnect:(s:string)=>void,private readonly factory:SocketFactory=nativeSocket){}
   get ready(){return this.bootstrapped&&this.ordersReady&&this.balanceReady&&this.socket?.readyState===WebSocket.OPEN;}
   get snapshot(){return [...this.positions.values()];}
   connect(){
@@ -48,6 +48,7 @@ export class PolyPrivateStream{
     const fail=(reason:string)=>{if(gen!==this.generation)return;this.bootstrapped=this.ordersReady=this.balanceReady=false;this.onDisconnect(reason);ws.close();};
     ws.addEventListener("open",()=>{for(const type of ["ORDER","ORDER_SNAPSHOT","POSITION","ACCOUNT_BALANCE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type}}));
       void this.client.positions().then(raw=>{if(gen!==this.generation||ws.readyState!==WebSocket.OPEN)return;for(const p of parsePositionSnapshot(raw))this.positions.set(p.marketId,p);this.bootstrapped=true;for(const f of this.queued)this.apply(f);this.queued=[];}).catch(()=>fail("PolyUS REST position bootstrap failed"));
+      void this.client.request("GET","/v1/account/balances").then(raw=>{if(gen!==this.generation||ws.readyState!==WebSocket.OPEN)return;if(!array(object(raw).balances).map(object).some(x=>x.currency==="USD"))throw new Error("missing USD account");this.balanceReady=true;}).catch(()=>fail("PolyUS REST balance bootstrap failed"));
     });
     ws.addEventListener("message",evt=>{try{if(gen!==this.generation)return;const f=socketJson(evt.data);if(f.error)throw new Error("subscription error");
       if(f.orderSubscriptionSnapshot&&f.requestId==="ORDER_SNAPSHOT")this.ordersReady=object(f.orderSubscriptionSnapshot).eof===true;
