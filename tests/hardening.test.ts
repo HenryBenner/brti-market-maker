@@ -58,7 +58,7 @@ test('fast guard blocks and cancels side before next planner cycle',async()=>{
 test('batch OMS confirms cancels via private events and preserves reservations',async()=>{
  const l=new Ledger(':memory:');let n=0,batches=0,cancels=0,reads=0;
  const a=quote(),b=quote('kalshi',{side:'ASK',price:price(5300),clientId:'b'}),qs=[a,b];
- const t:LiveTransport={place:async()=>{throw Error('expected batch');},placeBatch:async(_v,xs)=>{batches++;return new Map(xs.map(q=>[q.clientId,q.clientId]));},cancel:async()=>{},cancelBatch:async()=>{cancels++;},deferCancelConfirmation:true,inspect:async()=>{reads++;throw Error('unnecessary read');},emergency:async()=>{},accounts:async()=>accounts};
+ const t:LiveTransport={place:async()=>{throw Error('expected batch');},placeBatch:async(_v,xs)=>{batches++;return {accepted:new Map(xs.map(q=>[q.clientId,q.clientId])),rejected:new Map()};},cancel:async()=>{},cancelBatch:async()=>{cancels++;},deferCancelConfirmation:true,inspect:async()=>{reads++;throw Error('unnecessary read');},emergency:async()=>{},accounts:async()=>accounts};
  const m=new LiveManager(t,l,500000000n,()=>++n,()=>{});m.bootstrap(accounts);await m.quote(qs,()=>true);assert.equal(batches,1);const locked=m.capital.available('kalshi');
  await m.quote([],()=>true);assert.equal(cancels,1);assert.equal(reads,0);assert.equal(m.capital.available('kalshi'),locked);
  for(const q of qs)m.onOrder({venue:'kalshi',id:q.clientId,marketId:q.contract.marketId,status:'CANCELED',filled:qty(0),remaining:qty(0)});

@@ -5,8 +5,14 @@ import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
 import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
-import {errorDetails,readContext,transientReadError} from '../venues/common.js';
+import {errorDetails,readContext,transientReadError,type HttpError} from '../venues/common.js';
+import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 
+export interface BatchPlacementResult {
+  accepted:ReadonlyMap<string,string>;
+  rejected:ReadonlyMap<string,HttpError>;
+  failure?:{error:unknown};
+}
 export interface LiveTransport {
   /** Set only by the exchange-free paper transport. */
   paperTrackBankroll?:boolean;
@@ -17,7 +23,7 @@ export interface LiveTransport {
   reconcileCreate?(orders:readonly OrderState[]):Promise<ReadonlyMap<string,OrderObservation>>;
   openOrders?():Promise<OrderObservation[]>;
   place(q:Quote):Promise<string>;
-  placeBatch?(venue:Venue,quotes:readonly Quote[]):Promise<ReadonlyMap<string,string>>;
+  placeBatch?(venue:Venue,quotes:readonly Quote[]):Promise<BatchPlacementResult>;
   cancelBatch?(venue:Venue,orders:readonly OrderState[]):Promise<unknown>;
   deferCancelConfirmation?:boolean;
   decrease?(order:OrderState,remaining:QtyInt):Promise<unknown>;
@@ -41,7 +47,7 @@ export class LiveManager{
   private readonly unknownObs=new Map<string,OrderObservation>();private readonly placing=new Set<Venue>();private readonly cancelling=new Map<string,Promise<unknown>>();
   private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
   private readonly sideEpoch:Record<Side,number>={BID:0,ASK:0};
-  private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
+  private readonly postOnlyRejected=new Set<string>();private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
   constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error){this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n,transport.paperTrackBankroll===true);}
   get halted(){return !!this.failure;}
@@ -89,7 +95,13 @@ export class LiveManager{
         this.report('PolyUS action rejected; original order state retained');
         // A rejected cancel/modify is not a terminal order rejection.
       }
-      if(obs.marketId!==o.contract.marketId||obs.filled<0||obs.remaining<0||obs.filled>o.qty||obs.filled+obs.remaining>o.qty)throw new Error('order observation mismatch');
+      if(obs.marketId!==o.contract.marketId||obs.clientId!==undefined&&obs.clientId!==o.clientId||obs.filled<0||obs.remaining<0||obs.filled>o.qty||obs.filled+obs.remaining>o.qty)throw new Error('order observation mismatch');
+      // An exchange can publish the canceled ID after a definitive post-only rejection.
+      // Contradictory activity must halt immediately, not be hidden by the terminal-state shortcut.
+      if(obs.venue==='kalshi'&&(this.postOnlyRejected.has(o.clientId)||o.status==='REJECTED')){
+        if(obs.filled!==0||!['CANCELED','REJECTED'].includes(obs.status))throw new Error('unexpected order state after rejection: '+obs.status);
+        return;
+      }
       if(obs.filled<o.filled)return; // earlier snapshot received after execution
       if(obs.filled>o.filled){const earlier=this.ahead.get(k);if(!earlier||obs.filled>=earlier.obs.filled)this.ahead.set(k,{obs,since:earlier?.since??this.now()});return;}
       this.ahead.delete(k);
@@ -105,6 +117,15 @@ export class LiveManager{
       this.registry.transition(o.clientId,obs.status,this.now());
     }catch(e){this.halt(e instanceof Error?e.message:'order reconciliation failed');}
   }
+  private rejectPostOnly(q:Quote,e:HttpError){
+    const o=this.registry.get(q.clientId)!;
+    const key=o.venueOrderId?this.key(q.contract.venue,o.venueOrderId):undefined;
+    if(o.filled!==0||!['PENDING','CANCEL_PENDING','CANCELED','REJECTED'].includes(o.status)||key&&(this.ahead.has(key)||this.bufferedFills.has(key)))throw new Error('post-only rejection contradicts private order activity');
+    this.postOnlyRejected.add(q.clientId);
+    if(!isTerminal(o))this.registry.transition(q.clientId,'REJECTED',this.now());
+    this.capital.release(q.clientId);
+    this.report('Post-only quote rejected; skipping '+JSON.stringify({venue:q.contract.venue,market:q.contract.marketId,price:q.price,clientId:q.clientId,...errorDetails(e)}));
+  }
   private async placeMany(candidates:readonly Quote[],ready:(q?:Quote)=>boolean){
     const quotes:Quote[]=[],epochs=new Map<string,number>();
     if(this.halted||!this.armed)return;
@@ -115,14 +136,27 @@ export class LiveManager{
     }
     if(!quotes.length)return;const venue=quotes[0].contract.venue;this.placing.add(venue);
     try{
-      const ids=this.transport.placeBatch&&quotes.length>1?await this.transport.placeBatch(venue,quotes):new Map([[quotes[0].clientId,await this.transport.place(quotes[0])]]);
-      if(ids.size!==quotes.length||new Set(ids.values()).size!==ids.size)throw new Error('ambiguous batch placement');
-      for(const q of quotes){const id=ids.get(q.clientId);if(!id)throw new Error('missing accepted order ID');this.registry.acknowledge(q.clientId,id,this.now());}
-      for(const q of quotes){const id=ids.get(q.clientId)!,k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
+      let result:BatchPlacementResult;
+      if(this.transport.placeBatch&&quotes.length>1)result=await this.transport.placeBatch(venue,quotes);
+      else{
+        const q=quotes[0];
+        try{result={accepted:new Map([[q.clientId,await this.transport.place(q)]]),rejected:new Map()};}
+        catch(e){if(venue==='kalshi'&&isKalshiPostOnlyCross(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
+      }
+      const {accepted:ids,rejected,failure}=result;
+      const clients=new Set(quotes.map(q=>q.clientId));
+      if(new Set(ids.values()).size!==ids.size||[...ids].some(([id,exchange])=>!clients.has(id)||!exchange||rejected.has(id))||[...rejected].some(([id,e])=>!clients.has(id)||venue!=='kalshi'||!isKalshiPostOnlyCross(e,quotes.length>1)))throw new Error('ambiguous batch placement');
+      if(!failure&&ids.size+rejected.size!==quotes.length)throw new Error('missing accepted order ID or definite rejection');
+      for(const q of quotes){const id=ids.get(q.clientId);if(id)this.registry.acknowledge(q.clientId,id,this.now());}
+      for(const q of quotes){const id=ids.get(q.clientId);if(!id)continue;const k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
         const obs=this.unknownObs.get(k);this.unknownObs.delete(k);if(obs)this.onOrder(obs);}
-      if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))this.halt('unmatched exchange events during submission');
+      // Preserve accepted IDs before halting a partially ambiguous batch.
+      if(failure)throw failure.error;
+      if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
+      for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectPostOnly(q,e);}
       await this.cancelMany(quotes.filter(q=>this.halted||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(q)).map(q=>this.registry.get(q.clientId)!));
-    }catch{
+    }catch(e){
+      this.report('Order create failed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));
       // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
       this.halt('ambiguous order placement: no automatic retry');
       try{
@@ -135,7 +169,8 @@ export class LiveManager{
           const earlier=this.unknownObs.get(k);this.unknownObs.delete(k);if(earlier)this.onOrder(earlier);this.onOrder(obs);
         }
         await this.cancelMany(quotes.map(q=>this.registry.get(q.clientId)!));
-        this.report('Ambiguous create reconciliation matched '+(recovered?.size??0)+'/'+quotes.length+'; unmatched slots remain locked');
+        const matched=quotes.filter(q=>{const o=this.registry.get(q.clientId)!;return isTerminal(o)||!!o.venueOrderId;}).length;
+        this.report('Ambiguous create reconciliation matched '+matched+'/'+quotes.length+'; '+(quotes.length-matched)+' unmatched slots remain locked');
       }catch(e){this.report('Ambiguous create reconciliation unconfirmed: '+String(e));}
     }finally{this.placing.delete(venue);}
   }

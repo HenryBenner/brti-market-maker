@@ -1,8 +1,12 @@
 import { formatPrice,formatQty,snap } from "../../core/fixed-point.js";
 import { assertNonCrossing,type Quote,type OrderState } from "../../core/types.js";
-import type { Sender,RequestPriority } from "../common.js";
+import { HttpError,type Sender,type RequestPriority } from "../common.js";
 const ROOT="/trade-api/v2/portfolio/events/orders";
 const GROUP="/trade-api/v2/portfolio/order_groups";
+/** A precise rejection, never inferred from a generic HTTP error or message. */
+export function isKalshiPostOnlyCross(e:unknown,batch=false):e is HttpError{
+  return e instanceof HttpError&&e.method==="POST"&&e.path===ROOT+(batch?"/batched":"")&&e.status===(batch?201:400)&&e.code==="invalid_order"&&typeof e.details==="string"&&/^\s*post[ -]only cross\s*[.!]?\s*$/i.test(e.details);
+}
 export function kalshiPayload(q:Quote,group:string,now=Date.now()){
   assertNonCrossing([q]);if(q.contract.venue!=="kalshi"||!group)throw new Error("Kalshi active order group required");
   if(snap(q.price,q.contract.ticks,q.side)!==q.price)throw new Error("unsnapped quote");
