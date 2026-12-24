@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {setImmediate} from "node:timers/promises";
-import {PolyPrivateStream} from "../src/venues/polymarket-us/private-stream.js";
+import {PolyPrivateStream,parsePolyPosition} from "../src/venues/polymarket-us/private-stream.js";
 import {PolyAuth} from "../src/venues/polymarket-us/auth.js";
 import type {PolyClient} from "../src/venues/polymarket-us/client.js";
 
@@ -79,4 +79,63 @@ test("PolyUS still accepts a private WS account balance snapshot",async()=>{
   ws.frame({accountBalancesSnapshot:{balances:[{currency:"USD"}]}});
   assert.equal(h.stream.ready,true);h.balances[0].resolve(usd);await setImmediate();
   assert.equal(h.stream.ready,true);h.stream.close();
+});
+const slug="cpc-btc-updown-15m-2026-12-24-1930z";
+const livePosition={marketMetadata:{slug},netPositionDecimal:"1.00",qtyAvailableDecimal:"1.00"};
+const positionFrame=(afterPosition:unknown,beforePosition:unknown=null,marketSlug?:string)=>({positionSubscription:{afterPosition,beforePosition,marketSlug}});
+async function readyHarness(){
+  const h=harness(),ws=h.connect();ws.frame(orders());h.positions[0].resolve({positions:{},eof:true});h.balances[0].resolve(usd);
+  await setImmediate();assert.equal(h.stream.ready,true);return {...h,ws};
+}
+test("PolyUS live position metadata slug updates snapshot with no legacy marketSlug",async()=>{
+  const h=await readyHarness();h.ws.frame(positionFrame(livePosition));
+  assert.deepEqual(h.stream.snapshot,[{marketId:slug,netYes:100,available:100}]);assert(h.stream.ready);assert.deepEqual(h.reasons,[]);
+  h.stream.close();
+});
+test("PolyUS null afterPosition removes position using beforePosition metadata",async()=>{
+  const h=await readyHarness();h.ws.frame(positionFrame(livePosition));
+  assert.equal(h.stream.snapshot.length,1);h.ws.frame(positionFrame(null,livePosition));
+  assert.deepEqual(h.stream.snapshot,[]);assert(h.stream.ready);assert.deepEqual(h.reasons,[]);h.stream.close();
+});
+test("PolyUS parsePolyPosition supports REST metadata and retains explicit and legacy ID precedence",()=>{
+  assert.deepEqual(parsePolyPosition(livePosition),{marketId:slug,netYes:100,available:100});
+  assert.equal(parsePolyPosition({...livePosition,marketSlug:"legacy"}).marketId,"legacy");
+  assert.equal(parsePolyPosition({...livePosition,marketSlug:"legacy"},"explicit").marketId,"explicit");
+});
+test("PolyUS position updates preserve legacy and envelope slug precedence",async()=>{
+  const h=await readyHarness();
+  h.ws.frame(positionFrame({...livePosition,marketSlug:"legacy"},null,"envelope"));
+  h.ws.frame(positionFrame(livePosition,null,"envelope"));
+  assert.deepEqual(h.stream.snapshot.map(p=>p.marketId),["legacy","envelope"]);
+  assert(h.stream.ready);assert.deepEqual(h.reasons,[]);h.stream.close();
+});
+test("PolyUS positionId suffix works with null metadata for updates and closes",async()=>{
+  const h=await readyHarness(),p={...livePosition,marketMetadata:null,positionId:"example-uuid:YES:"+slug};
+  h.ws.frame(positionFrame(p));assert.deepEqual(h.stream.snapshot,[{marketId:slug,netYes:100,available:100}]);
+  h.ws.frame(positionFrame(null,p));assert.deepEqual(h.stream.snapshot,[]);assert(h.stream.ready);assert.deepEqual(h.reasons,[]);
+  h.stream.close();
+});
+test("PolyUS queued live position update is applied after REST bootstrap",async()=>{
+  const h=harness(),ws=h.connect();ws.frame(orders());ws.frame(positionFrame(livePosition));h.balances[0].resolve(usd);
+  assert.deepEqual(h.stream.snapshot,[]);h.positions[0].resolve({positions:{},eof:true});await setImmediate();
+  assert.deepEqual(h.stream.snapshot,[{marketId:slug,netYes:100,available:100}]);assert(h.stream.ready);assert.deepEqual(h.reasons,[]);
+  h.stream.close();
+});
+const noSlug={marketMetadata:null,netPositionDecimal:"1.00",qtyAvailableDecimal:"1.00",positionId:"example-uuid:YES:"};
+for(const [name,frame,reason] of [
+  ["missing slug",positionFrame(noSlug),"missing PolyUS position market slug"],
+  ["missing both positions",positionFrame(null,null,slug),"missing PolyUS position before and after state"],
+  ["malformed metadata",positionFrame({...livePosition,marketMetadata:"invalid"}),"expected object"],
+  ["subscription error",{error:{message:"bad subscription"}},"subscription error"]
+] as const){
+  test("PolyUS fails closed and reports underlying "+name,async()=>{
+    const h=await readyHarness();h.ws.frame(frame);await setImmediate();
+    assert.equal(h.stream.ready,false);assert.equal(h.ws.readyState,WebSocket.CLOSED);
+    assert.equal(h.reasons[0],"PolyUS private frame error: "+reason);
+  });
+}
+test("PolyUS malformed queued position frame preserves private frame error reason",async()=>{
+  const h=harness(),ws=h.connect();ws.frame(orders());ws.frame(positionFrame(noSlug));h.balances[0].resolve(usd);h.positions[0].resolve({positions:{},eof:true});
+  await setImmediate();assert.equal(h.stream.ready,false);assert.equal(ws.readyState,WebSocket.CLOSED);
+  assert.equal(h.reasons[0],"PolyUS private frame error: missing PolyUS position market slug");
 });

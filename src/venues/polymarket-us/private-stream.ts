@@ -3,8 +3,21 @@ import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,decimal,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { PolyClient } from "./client.js";
 import {polyOrder,type OrderObservation} from "../account.js";
+const nonempty=(value:unknown)=>typeof value==="string"&&value.trim().length>0?value:undefined;
+function metadataSlug(p?:Record<string,unknown>){return p?.marketMetadata==null?undefined:nonempty(object(p.marketMetadata).slug);}
+function positionIdSlug(id:unknown){
+  if(typeof id!=="string")return undefined;
+  const first=id.indexOf(":"),second=id.indexOf(":",first+1);
+  return first>0&&second>first+1?nonempty(id.slice(second+1)):undefined;
+}
+function positionMarketId(p:Record<string,unknown>,envelope?:Record<string,unknown>,before?:Record<string,unknown>){
+  const slug=nonempty(p.marketSlug)??nonempty(envelope?.marketSlug)??metadataSlug(p)??metadataSlug(before)??positionIdSlug(p.positionId)??positionIdSlug(before?.positionId);
+  if(!slug)throw new Error("missing PolyUS position market slug");
+  return slug;
+}
+const frameError=(e:unknown)=>"PolyUS private frame error: "+(e instanceof Error?e.message:String(e));
 export function parsePolyPosition(raw:unknown,marketId?:string):Position{
-  const p=object(raw);return {marketId:marketId??string(p.marketSlug),netYes:parseQty(decimal(p.netPositionDecimal??p.netPosition)),available:parseQty(decimal(p.qtyAvailableDecimal??p.qtyAvailable))};
+  const p=object(raw);return {marketId:marketId??positionMarketId(p),netYes:parseQty(decimal(p.netPositionDecimal??p.netPosition)),available:parseQty(decimal(p.qtyAvailableDecimal??p.qtyAvailable))};
 }
 export function parsePositionSnapshot(raw:unknown):Position[]{
   const positions=object(raw).positions;
@@ -47,23 +60,25 @@ export class PolyPrivateStream{
     const path="/v1/ws/private",ws=this.factory("wss://api.polymarket.us"+path,this.client.auth.headers("GET",path));this.socket=ws;
     const fail=(reason:string)=>{if(gen!==this.generation)return;this.bootstrapped=this.ordersReady=this.balanceReady=false;this.onDisconnect(reason);ws.close();};
     ws.addEventListener("open",()=>{for(const type of ["ORDER","ORDER_SNAPSHOT","POSITION","ACCOUNT_BALANCE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type}}));
-      void this.client.positions().then(raw=>{if(gen!==this.generation||ws.readyState!==WebSocket.OPEN)return;for(const p of parsePositionSnapshot(raw))this.positions.set(p.marketId,p);this.bootstrapped=true;for(const f of this.queued)this.apply(f);this.queued=[];}).catch(()=>fail("PolyUS REST position bootstrap failed"));
+      void this.client.positions().then(raw=>{if(gen!==this.generation||ws.readyState!==WebSocket.OPEN)return;for(const p of parsePositionSnapshot(raw))this.positions.set(p.marketId,p);this.bootstrapped=true;try{for(const f of this.queued)this.apply(f);}catch(e){fail(frameError(e));}finally{this.queued=[];}}).catch(()=>fail("PolyUS REST position bootstrap failed"));
       void this.client.request("GET","/v1/account/balances").then(raw=>{if(gen!==this.generation||ws.readyState!==WebSocket.OPEN)return;if(!array(object(raw).balances).map(object).some(x=>x.currency==="USD"))throw new Error("missing USD account");this.balanceReady=true;}).catch(()=>fail("PolyUS REST balance bootstrap failed"));
     });
     ws.addEventListener("message",evt=>{try{if(gen!==this.generation)return;const f=socketJson(evt.data);if(f.error)throw new Error("subscription error");
       if(f.orderSubscriptionSnapshot&&f.requestId==="ORDER_SNAPSHOT")this.ordersReady=object(f.orderSubscriptionSnapshot).eof===true;
       if(f.accountBalancesSnapshot)this.balanceReady=true;
       if(!this.bootstrapped&&f.positionSubscription)this.queued.push(f);else this.apply(f);
-    }catch{fail("PolyUS private frame error");}});
+    }catch(e){fail(frameError(e));}});
     ws.addEventListener("close",()=>fail("PolyUS private stream closed"));ws.addEventListener("error",()=>fail("PolyUS private stream error"));return ws;
   }
   private apply(f:Record<string,unknown>){
     if(f.positionSubscription){
       const x=object(f.positionSubscription);
-      const p=object(x.afterPosition);
-      const marketId=string(p.marketSlug??x.marketSlug);
-      const pos=parsePolyPosition(p,marketId);
-      this.positions.set(pos.marketId,pos);
+      const after=x.afterPosition==null?undefined:object(x.afterPosition),before=x.beforePosition==null?undefined:object(x.beforePosition);
+      const p=after??before;
+      if(!p)throw new Error("missing PolyUS position before and after state");
+      const marketId=positionMarketId(p,x,before);
+      if(after){const pos=parsePolyPosition(after,marketId);this.positions.set(pos.marketId,pos);}
+      else this.positions.delete(marketId);
     }
     this.onFrame(f);
   }
