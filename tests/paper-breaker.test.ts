@@ -95,7 +95,7 @@ test("run config records effective startup settings exactly once",t=>{
   const {ledger:l,db}=database(t),profile={...getProfile("15m-canary"),kVolInt:{kalshi:123,"polymarket-us":234},toxBufferInt:{kalshi:10,"polymarket-us":20}};
   assert(l.recordRunConfig(startupConfig("paper",profile,"observe",1000)));assert(!l.recordRunConfig(startupConfig("paper",profile,"halt",2000)));
   const row=db.prepare("SELECT * FROM run_config").get()!;
-  assert.deepEqual({...row},{id:1,started_at_ms:1000,mode:"paper",profile:"15m-canary",kalshi_k_vol_int:123,kalshi_tox_buffer_int:10,poly_k_vol_int:234,poly_tox_buffer_int:20,paper_breaker_mode:"observe",paper_fill_model:"conservative",paper_place_latency_ms:50,paper_cancel_latency_ms:75,paper_track_bankroll:1,paper_hard_expiry_cutoff:0,quote_cancel_lead_ms:0,gamma_protect_wings:0});
+  assert.deepEqual({...row},{id:1,started_at_ms:1000,mode:"paper",profile:"15m-canary",kalshi_k_vol_int:123,kalshi_tox_buffer_int:10,poly_k_vol_int:234,poly_tox_buffer_int:20,paper_breaker_mode:"observe",paper_fill_model:"conservative",paper_place_latency_ms:50,paper_cancel_latency_ms:75,paper_track_bankroll:1,paper_hard_expiry_cutoff:0,quote_cancel_lead_ms:0,poly_quote_cancel_lead_ms:0,gamma_protect_wings:0});
 });
 test("venue and 15m window losses are observed independently of profitable combined PnL",t=>{
   const {ledger:l,db}=database(t);

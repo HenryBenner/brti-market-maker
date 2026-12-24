@@ -2,7 +2,7 @@
 export interface RuntimeQuoteState{
   stopping:boolean;managerHalted:boolean;haltReason?:string;guardHalted:boolean;
   marketFailure:boolean;marketFailureReason?:string;feedFailure:boolean;feedFailureReason?:string;
-  privateReady:boolean;live:boolean;discoveryAgeMs:number;accountAgeMs:number;maintenance:boolean;
+  privateReady:boolean;live:boolean;discoveryAgeMs:number;accountAgeMs:number;maintenance:boolean;kalshiMaintenance?:boolean;maintenanceRecovery?:boolean;kalshiStatusUnknown?:boolean;
 }
 export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
   const reasons:string[]=[];
@@ -14,6 +14,8 @@ export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
   if(!s.privateReady)reasons.push('private account feeds not ready');
   if(s.discoveryAgeMs>=60000)reasons.push('market discovery stale (60s)');
   if(s.live&&s.accountAgeMs>=15000)reasons.push('account reconciliation stale (15s)');
-  if(s.maintenance)reasons.push('PolyUS maintenance window');
+  if(s.maintenance)reasons.push(s.kalshiMaintenance?'Kalshi exchange maintenance':'PolyUS maintenance window');
+  if(s.maintenanceRecovery)reasons.push('awaiting post-maintenance reconciliation');
+  if(s.kalshiStatusUnknown)reasons.push('Kalshi exchange status unavailable');
   return reasons;
 }

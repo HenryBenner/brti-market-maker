@@ -1,7 +1,7 @@
 import {readFileSync} from "node:fs";
 import type {CanonicalContract,Venue} from "../core/types.js";
 import type {MarketProfile} from "../config/profiles.js";
-import {array,object} from "../venues/common.js";
+import {array,object,readContext} from "../venues/common.js";
 import type {KalshiClient} from "../venues/kalshi/client.js";
 import type {PolyClient} from "../venues/polymarket-us/client.js";
 import {kalshiContract,polyContract,matchContracts,type SettlementAttestation} from "./contract-matcher.js";
@@ -37,7 +37,7 @@ export async function fetchMarketCandidates(k:Pick<KalshiClient,'request'>,p:Pic
     let cursor='';const seen=new Set<string>();
     for(let page=0;;page++){
       if(page>=100||seen.has(cursor))throw new Error('Kalshi discovery pagination incomplete');seen.add(cursor);
-      const x=object(await k.request('GET','/trade-api/v2/markets?limit=200&status=open&series_ticker='+encodeURIComponent(series)+(cursor?'&cursor='+encodeURIComponent(cursor):'')));
+      const x=object(await readContext({venue:'kalshi',market:series,operation:'discovery'},()=>k.request('GET','/trade-api/v2/markets?limit=200&status=open&series_ticker='+encodeURIComponent(series)+(cursor?'&cursor='+encodeURIComponent(cursor):''))));
       for(const market of array(x.markets))raw.push({venue:'kalshi',market});cursor=typeof x.cursor==='string'?x.cursor:'';if(!cursor)break;
     }
   }
@@ -45,7 +45,7 @@ export async function fetchMarketCandidates(k:Pick<KalshiClient,'request'>,p:Pic
   for(let page=0;;page++){
     if(page>=100)throw new Error('PolyUS discovery pagination incomplete');
     const category=process.env.POLY_DISCOVERY_CATEGORY;
-    const x=object(await p.publicGet('/v1/markets?active=true&closed=false&limit='+limit+'&offset='+page*limit+'&endDateMin='+encodeURIComponent(new Date(now).toISOString())+'&endDateMax='+encodeURIComponent(new Date(now+86400000).toISOString())+(category?'&categories='+encodeURIComponent(category):'')));
+    const x=object(await readContext({venue:'polymarket-us',operation:'discovery'},()=>p.publicGet('/v1/markets?active=true&closed=false&limit='+limit+'&offset='+page*limit+'&endDateMin='+encodeURIComponent(new Date(now).toISOString())+'&endDateMax='+encodeURIComponent(new Date(now+86400000).toISOString())+(category?'&categories='+encodeURIComponent(category):''))));
     const markets=array(x.markets);for(const market of markets)raw.push({venue:'polymarket-us',market});if(markets.length<limit)break;
   }
   return raw;

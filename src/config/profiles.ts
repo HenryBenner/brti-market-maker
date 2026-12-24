@@ -5,7 +5,7 @@ export interface MarketProfile {
   id: string; assets?: readonly ["BTC"]; timeframeSeconds: number; kinds: readonly ContractKind[]; referenceKinds?: readonly ContractKind[]; structuralMinEdgeInt?: number;
   kalshiSeries: readonly string[]; capitalCapMicros: bigint; clipMin: ReturnType<typeof qty>; clipMax: ReturnType<typeof qty>;
   gammaPauseSeconds: number; cutoffSeconds: number; maxFeedAgeMs: number; quantileDf: number;
-  quoteCancelLeadMs?:number; gammaProtectWings?:boolean;
+  quoteCancelLeadMs?:number; polyQuoteCancelLeadMs?:number; gammaProtectWings?:boolean;
   liveClipBounds?:boolean;
   inventoryGamma: number; kVolInt?: Partial<Record<"kalshi"|"polymarket-us",number>>; toxBufferInt?: Partial<Record<"kalshi"|"polymarket-us",number>>; offloadHorizonSeconds: number; minHalfSpreadInt: number;
 }
@@ -26,5 +26,6 @@ export function getProfile(name: string,paper?:PaperSettings,live=false): Market
   if(!Object.hasOwn(profiles,name)) throw new Error("unknown profile");
   const profile:MarketProfile=profiles[name as keyof typeof profiles];
   const number=(key:string,fallback:number)=>{const raw=process.env[key];if(raw===undefined||raw==="")return fallback;const value=Number(raw);if(!Number.isFinite(value)||value<0||value>10000)throw new Error("invalid "+key);return value;};
-  return {...profile,...(live?liveClipBounds(profile):{}),quoteCancelLeadMs:paper?.quoteCancelLeadMs??0,gammaProtectWings:paper?.gammaProtectWings??false,kVolInt:{kalshi:number("KALSHI_K_VOL_INT",profile.kVolInt?.kalshi??100),"polymarket-us":number("POLY_K_VOL_INT",profile.kVolInt?.["polymarket-us"]??100)},toxBufferInt:{kalshi:number("KALSHI_TOX_BUFFER_INT",profile.toxBufferInt?.kalshi??0),"polymarket-us":number("POLY_TOX_BUFFER_INT",profile.toxBufferInt?.["polymarket-us"]??0)}};
+  return {...profile,...(live?liveClipBounds(profile):{}),quoteCancelLeadMs:paper?.quoteCancelLeadMs??0,polyQuoteCancelLeadMs:paper?.polyQuoteCancelLeadMs,gammaProtectWings:paper?.gammaProtectWings??false,kVolInt:{kalshi:number("KALSHI_K_VOL_INT",profile.kVolInt?.kalshi??100),"polymarket-us":number("POLY_K_VOL_INT",profile.kVolInt?.["polymarket-us"]??100)},toxBufferInt:{kalshi:number("KALSHI_TOX_BUFFER_INT",profile.toxBufferInt?.kalshi??0),"polymarket-us":number("POLY_TOX_BUFFER_INT",profile.toxBufferInt?.["polymarket-us"]??0)}};
 }
+export function cancelLeadMs(profile:Pick<MarketProfile,'quoteCancelLeadMs'|'polyQuoteCancelLeadMs'>,venue:string){return (venue==='polymarket-us'?profile.polyQuoteCancelLeadMs:undefined)??profile.quoteCancelLeadMs??0;}

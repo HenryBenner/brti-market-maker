@@ -46,7 +46,24 @@ export function configuredBucket(prefix:string,defaults:readonly [number,number,
 }
 export type Sender = (method:string,path:string,body?:unknown,urgent?:RequestPriority,cost?:number)=>Promise<unknown>;
 export class HttpError extends Error {
-  constructor(readonly status:number,readonly method:string,readonly path:string,readonly retryAfterMs?:number){super(method+" "+path.split("?")[0]+" failed ("+status+")");}
+  constructor(readonly status:number,readonly method:string,readonly path:string,readonly retryAfterMs?:number,readonly code?:string,detail?:string){super(method+" "+path.split("?")[0]+" failed ("+status+")"+(detail?": "+detail:""));}
+}
+export type ReadContext={venue:'kalshi'|'polymarket-us';market?:string;operation:'settlement'|'discovery'|'account'|'order-status'|'exchange-status'};
+export class VenueReadError extends Error{
+  constructor(readonly context:ReadContext,cause:unknown){super(cause instanceof Error?cause.message:String(cause),{cause});}
+}
+export async function readContext<T>(context:ReadContext,fn:()=>Promise<T>):Promise<T>{try{return await fn();}catch(e){throw new VenueReadError(context,e);}}
+export function errorDetails(error:unknown){
+  const outer=error instanceof VenueReadError?error.context:undefined;
+  const chain:unknown[]=[];let e=error;
+  while(e!==undefined&&e!==null&&!chain.includes(e)&&chain.length<8){chain.push(e);e=typeof e==='object'?(e as {cause?:unknown}).cause:undefined;}
+  const field=(key:string)=>chain.map(x=>x!==null&&typeof x==='object'?(x as Record<string,unknown>)[key]:undefined).find(v=>typeof v==='string'||typeof v==='number');
+  return {...outer,message:error instanceof Error?error.message:String(error),status:field('status'),code:field('code'),cause:chain.length>1?String(chain.at(-1)):undefined,path:field('path')};
+}
+export function transientReadError(e:unknown){
+  if(!(e instanceof VenueReadError))return false;
+  const d=errorDetails(e),root=e.cause;
+  return [408,429,500,502,503,504].includes(Number(d.status))||['ETIMEDOUT','ECONNRESET','ECONNREFUSED','EAI_AGAIN','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_SOCKET'].includes(String(d.code))||(root instanceof Error&&['TimeoutError','AbortError'].includes(root.name));
 }
 export function rateLimitDelay(headers:Headers,now=Date.now()):number|undefined{
   const retry=headers.get("Retry-After"),reset=headers.get("X-RateLimit-Reset");
@@ -65,7 +82,11 @@ export async function rateLimited(bucket:TokenBucket,cost:number,priority:Reques
 }
 export async function requestJson(fetcher:typeof fetch,url:string,method:string,headers:Record<string,string>,body?:unknown):Promise<unknown>{
   const result=await fetcher(url,{method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
-  if(!result.ok) throw new HttpError(result.status,method,new URL(url).pathname,rateLimitDelay(result.headers));
+  if(!result.ok||(new URL(url).pathname==='/trade-api/v2/exchange/status'&&result.status!==200)){
+    let code:string|undefined,detail:string|undefined;
+    try{const raw=object(await result.json()),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')detail=e.message;}catch{/* status alone is authoritative */}
+    throw new HttpError(result.status,method,new URL(url).pathname,rateLimitDelay(result.headers),code,detail);
+  }
   const text=await result.text();return text?JSON.parse(text):null;
 }
 export function object(v:unknown):Record<string,unknown>{if(!v||typeof v!=="object"||Array.isArray(v))throw new Error("expected object");return v as Record<string,unknown>;}

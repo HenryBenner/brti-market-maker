@@ -16,7 +16,8 @@
     "scan": "node --env-file-if-exists=.env dist/app/orchestrator.js scan",
     "poly-check": "node --env-file-if-exists=.env dist/app/poly-check.js",
     "paper": "node --env-file-if-exists=.env dist/app/orchestrator.js paper",
-    "live": "node --env-file-if-exists=.env dist/app/orchestrator.js live"
+    "live": "node --env-file-if-exists=.env dist/app/orchestrator.js live",
+    "trends": "node --env-file-if-exists=.env dist/app/trends.js"
   },
   "dependencies": { "polymarket-us": "0.1.1" },
   "devDependencies": { "@types/node": "22.16.5", "tsx": "4.20.3", "typescript": "5.8.3" }

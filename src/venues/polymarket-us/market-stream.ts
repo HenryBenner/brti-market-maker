@@ -22,6 +22,10 @@ export function polyTrade(raw:unknown,atMs:number):Extract<ReplayEvent,{kind:"tr
     else if(m.side==="ORDER_SIDE_SELL")side="ASK";
   }
   if(!side)throw new Error("unknown PolyUS trade direction: maker.intent="+(typeof intent==="string"?intent:String(intent??"missing"))+", maker.side="+(typeof m.side==="string"?m.side:"missing or invalid"));
+  const taker=t.taker&&typeof t.taker==="object"&&!Array.isArray(t.taker)?t.taker as Record<string,unknown>:undefined;
+  const takerSide=taker?.side??t.taker_side??t.takerSide;
+  const aggressor=takerSide==="ORDER_SIDE_BUY"||takerSide==="BUY"||takerSide==="buy"?"BID":takerSide==="ORDER_SIDE_SELL"||takerSide==="SELL"||takerSide==="sell"?"ASK":undefined;
+  if(aggressor===side)logThrottled("PolyUS maker/taker direction conflict",String(t.marketSlug),{marketSlug:t.marketSlug,tradeId:t.id,makerIntent:intent,makerSide:m.side,takerSide,restingSide:side},5000);
   const quantity=parseQty(decimal(typeof t.quantity==="object"?object(t.quantity).value:t.quantity));
   if(quantity<=0)throw new Error("non-positive PolyUS trade quantity");
   return {kind:"trade",atMs,venue:"polymarket-us",marketId:string(t.marketSlug),restingSide:side,price:parsePrice(decimal(object(t.price).value)),qty:quantity};

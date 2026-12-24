@@ -100,6 +100,8 @@ Use Ctrl+C or SIGTERM for controlled shutdown. The runtime cancels and checks li
 
 ## Architecture
 
+After building, run `npm run trends -- data/stream-paper-123.db data/stream-paper-456.db` for read-only venue and fair/midpoint discrepancy statistics (or omit paths to scan paper DBs under DATA_DIR). Spread and settled cash are cents per contract; Brier compares the model and midpoint on the same settled, midpoint-available fills, weighted by contracts. Missing historical data stays unavailable. The five nullable pricing columns capture the model inputs associated with the recorded fair mark, not an interpolated price at the execution instant. `POLY_QUOTE_CANCEL_LEAD_MS` optionally overrides the paper/replay cancel lead for PolyUS only.
+
 - core: fixed-point order prices and quantities, exact microdollar accounting, typed events
 - venues: Ed25519 and Kalshi RSA-PSS signatures, canonical YES-book adapters, asynchronous post-only order routing, REST account snapshots and private order/fill feeds
 - pricing: BRTI 1/5 Hz, aligned 60-second TWAP variance collapse, Student-t fair values, constituent L2 and signed taker flows

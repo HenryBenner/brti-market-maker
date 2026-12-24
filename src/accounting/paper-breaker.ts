@@ -16,7 +16,7 @@ export function paperBreakerMode(mode:RunMode,env:NodeJS.ProcessEnv=process.env)
 export function startupConfig(mode:RunMode,profile:MarketProfile,breakerMode:BreakerMode,startedAtMs=Date.now(),paper:PaperSettings|undefined=paperSettings(mode,{})):RunConfig{
   return {startedAtMs,mode,profile:profile.id,kalshiKVolInt:profile.kVolInt?.kalshi??100,kalshiToxBufferInt:profile.toxBufferInt?.kalshi??0,
     polyKVolInt:profile.kVolInt?.["polymarket-us"]??100,polyToxBufferInt:profile.toxBufferInt?.["polymarket-us"]??0,paperBreakerMode:mode==="paper"?breakerMode:"halt",
-    ...(mode!=='live'&&paper?{paperFillModel:paper.fillModel,paperPlaceLatencyMs:paper.placeLatencyMs,paperCancelLatencyMs:paper.cancelLatencyMs,paperTrackBankroll:paper.trackBankroll,paperHardExpiryCutoff:paper.hardExpiryCutoff,quoteCancelLeadMs:paper.quoteCancelLeadMs,gammaProtectWings:paper.gammaProtectWings}:{})};
+    ...(mode!=='live'&&paper?{paperFillModel:paper.fillModel,paperPlaceLatencyMs:paper.placeLatencyMs,paperCancelLatencyMs:paper.cancelLatencyMs,paperTrackBankroll:paper.trackBankroll,paperHardExpiryCutoff:paper.hardExpiryCutoff,quoteCancelLeadMs:paper.quoteCancelLeadMs,polyQuoteCancelLeadMs:paper.polyQuoteCancelLeadMs??paper.quoteCancelLeadMs,gammaProtectWings:paper.gammaProtectWings}:{})};
 }
 const OBSERVATION_INTERVAL_MS=5000, WORSEN_INTERVAL_MS=30000, WORSEN_MICROS=1_000_000n;
 const VENUES=["kalshi","polymarket-us"] as const;

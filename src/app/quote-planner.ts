@@ -8,6 +8,7 @@ import {FlowZScore} from '../risk/toxicity-guard.js';
 import {CrossVenueMM} from '../strategy/cross-venue-mm.js';
 import {StructuralLadderQuoter,structuralSurface} from '../strategy/structural-ladder-quoter.js';
 import {marketKey,type IQuotingStrategy} from '../strategy/interface.js';
+import type {PricingTelemetry} from '../accounting/ledger.js';
 
 /** Fair marks, fresh-book gating and per-contract toxicity cooldowns shared by streaming runtimes. */
 export class QuotePlanner{
@@ -19,12 +20,12 @@ export class QuotePlanner{
   brti(t:BrtiTick){this.oracle.ingestBrti(t);}
   spot(t:SpotTick){this.oracle.ingestSpot(t);if(t.depleted)this.depletion.set(t.source,t.atMs);}
   trade(t:SpotTrade){const f=this.flow.get(t.source);if(!f)return;this.tradeSeen.set(t.source,t.atMs);f.update(t.atMs,t.signedFlow);}
-  resetFeeds(){this.oracle.reset();this.tradeSeen.clear();this.depletion.clear();this.marks.clear();this.blocked.clear();for(const source of this.sources)this.flow.set(source,new FlowZScore());}
+  resetFeeds(){this.oracle.resetGap();this.tradeSeen.clear();this.depletion.clear();this.marks.clear();this.blocked.clear();for(const source of this.sources)this.flow.set(source,new FlowZScore());}
   forgetTrades(source:AggressorSource){this.tradeSeen.delete(source);this.flow.set(source,new FlowZScore());}
   book(b:BookSnapshot){this.books.set(marketKey(b.venue,b.marketId),b);}
   resetBooks(){this.books.clear();}
   calculate(now:number,contracts:readonly CanonicalContract[],calibrate=true){
-    const active=contracts.filter(c=>c.windowStartMs<=now&&c.windowEndMs>now),groups=new Map<number,CanonicalContract[]>(),fair=new Map<string,{probability:number;varianceSeconds:number}>();
+    const active=contracts.filter(c=>c.windowStartMs<=now&&c.windowEndMs>now),groups=new Map<number,CanonicalContract[]>(),fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();
     for(const c of active){const group=groups.get(c.windowEndMs)??[];group.push(c);groups.set(c.windowEndMs,group);}
     const flows=[...this.flow].map(([source,f])=>({z:f.update(now,0),depleted:now-(this.depletion.get(source)??-Infinity)<=500}));
     const fairErrors:{windowEndMs:number;reason:string}[]=[];
@@ -32,6 +33,7 @@ export class QuotePlanner{
       try{const input={...this.oracle.snapshot(now,end),tau:(end-now)/1000,df:this.profile.quantileDf};
         if(cs[0].kind==='UP_DOWN'){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
         else for(const [id,v] of structuralSurface(cs,input,calibrate?this.books:undefined,now,this.profile.maxFeedAgeMs))fair.set(id,v);
+        for(const c of cs){const f=fair.get(c.id);if(f)f.pricing={sigma1s:input.sigma1s,brtiPrice:input.spot,strike:Number(c.strike),tauEff:f.varianceSeconds,modelDf:input.df};}
       }catch(e){fairErrors.push({windowEndMs:end,reason:e instanceof Error?e.message:String(e)});}
     }
     const throttled=new Set<string>();

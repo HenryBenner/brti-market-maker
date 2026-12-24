@@ -11,15 +11,17 @@ export type PnlSummary=Record<Bucket,bigint>;
 export interface PnlAttribution{venue?:Venue;market?:string;fillId?:string}
 export interface PnlScope{venue?:Venue;market?:string}
 export interface ScopeSnapshot{pnl:PnlSummary;fillCount:number;matureFillCount:number}
+export interface PricingTelemetry{sigma1s:number;brtiPrice:number;strike:number;tauEff:number;modelDf:number}
 export interface FillContext{
   contract?:Pick<CanonicalContract,"windowStartMs"|"windowEndMs">;
   fairAtMs?:number;book?:BookSnapshot;quoteCreatedAtMs?:number;
+  pricing?:PricingTelemetry;
 }
 export interface RunConfig{
   startedAtMs:number;mode:"paper"|"live"|"replay";profile:string;
   kalshiKVolInt:number;kalshiToxBufferInt:number;polyKVolInt:number;polyToxBufferInt:number;paperBreakerMode:"observe"|"halt";
   paperFillModel?:'conservative'|'legacy';paperPlaceLatencyMs?:number;paperCancelLatencyMs?:number;paperTrackBankroll?:boolean;
-  paperHardExpiryCutoff?:boolean;quoteCancelLeadMs?:number;gammaProtectWings?:boolean;
+  paperHardExpiryCutoff?:boolean;quoteCancelLeadMs?:number;polyQuoteCancelLeadMs?:number;gammaProtectWings?:boolean;
 }
 export interface BreakerEvent{
   atMs:number;scope:"combined"|"venue"|"window"|"market_window";venue?:Venue;marketId?:string;
@@ -56,8 +58,8 @@ export class Ledger{
         return changed;
       };
       const migrated=addColumns("pnl",{venue:"TEXT",market:"TEXT",fill_id:"TEXT"});
-      addColumns("fills",{order_id:"TEXT",window_start_ms:"INTEGER",window_end_ms:"INTEGER",seconds_to_expiry:"REAL",fair_at_ms:"INTEGER",fair_age_ms:"INTEGER",book_at_ms:"INTEGER",book_age_ms:"INTEGER",book_bid:"INTEGER",book_ask:"INTEGER",book_mid:"REAL",quote_created_at_ms:"INTEGER",quote_age_ms:"INTEGER"});
-      addColumns('run_config',{paper_fill_model:'TEXT',paper_place_latency_ms:'INTEGER',paper_cancel_latency_ms:'INTEGER',paper_track_bankroll:'INTEGER',paper_hard_expiry_cutoff:'INTEGER',quote_cancel_lead_ms:'INTEGER',gamma_protect_wings:'INTEGER'});
+      addColumns("fills",{order_id:"TEXT",window_start_ms:"INTEGER",window_end_ms:"INTEGER",seconds_to_expiry:"REAL",fair_at_ms:"INTEGER",fair_age_ms:"INTEGER",book_at_ms:"INTEGER",book_age_ms:"INTEGER",book_bid:"INTEGER",book_ask:"INTEGER",book_mid:"REAL",quote_created_at_ms:"INTEGER",quote_age_ms:"INTEGER",sigma_1s:"REAL",brti_price:"REAL",strike:"REAL",tau_eff:"REAL",model_df:"REAL"});
+      addColumns('run_config',{paper_fill_model:'TEXT',paper_place_latency_ms:'INTEGER',paper_cancel_latency_ms:'INTEGER',paper_track_bankroll:'INTEGER',paper_hard_expiry_cutoff:'INTEGER',quote_cancel_lead_ms:'INTEGER',poly_quote_cancel_lead_ms:'INTEGER',gamma_protect_wings:'INTEGER'});
       if(migrated){
         // Only backfill unambiguous exact fill-ID links, never infer an attribution from timestamps.
         this.db.exec(`UPDATE pnl AS p SET venue=f.venue,market=f.market,fill_id=f.id FROM fills AS f
@@ -75,7 +77,7 @@ export class Ledger{
   record(id:string,kind:string,atMs:number,payload:unknown){return this.db.prepare("INSERT OR IGNORE INTO events VALUES(?,?,?,?)").run(id,kind,atMs,safeJson(payload)).changes!==0;}
   order(state:OrderState){this.record(state.contract.venue+":"+state.clientId+":"+state.updatedMs+":"+state.status+":"+state.remaining+":"+state.venueOrderId,"order",state.updatedMs,state);}
   addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt,attribution:PnlAttribution={}){return this.db.prepare("INSERT OR IGNORE INTO pnl(id,at_ms,bucket,amount,venue,market,fill_id) VALUES(?,?,?,?,?,?,?)").run(id,atMs,bucket,String(amount),attribution.venue??null,attribution.market??null,attribution.fillId??null).changes!==0;}
-  recordRunConfig(c:RunConfig){const bool=(v:boolean|undefined)=>v===undefined?null:Number(v);return this.db.prepare("INSERT OR IGNORE INTO run_config(id,started_at_ms,mode,profile,kalshi_k_vol_int,kalshi_tox_buffer_int,poly_k_vol_int,poly_tox_buffer_int,paper_breaker_mode,paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,gamma_protect_wings) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode,c.paperFillModel??null,c.paperPlaceLatencyMs??null,c.paperCancelLatencyMs??null,bool(c.paperTrackBankroll),bool(c.paperHardExpiryCutoff),c.quoteCancelLeadMs??null,bool(c.gammaProtectWings)).changes!==0;}
+  recordRunConfig(c:RunConfig){const bool=(v:boolean|undefined)=>v===undefined?null:Number(v);return this.db.prepare("INSERT OR IGNORE INTO run_config(id,started_at_ms,mode,profile,kalshi_k_vol_int,kalshi_tox_buffer_int,poly_k_vol_int,poly_tox_buffer_int,paper_breaker_mode,paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,poly_quote_cancel_lead_ms,gamma_protect_wings) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode,c.paperFillModel??null,c.paperPlaceLatencyMs??null,c.paperCancelLatencyMs??null,bool(c.paperTrackBankroll),bool(c.paperHardExpiryCutoff),c.quoteCancelLeadMs??null,c.polyQuoteCancelLeadMs??null,bool(c.gammaProtectWings)).changes!==0;}
   recordBreakerEvent(e:BreakerEvent){
     const s=e.snapshot,p=s.pnl;
     return this.db.prepare("INSERT INTO breaker_events(at_ms,scope,venue,market_id,window_start_ms,window_end_ms,seconds_to_expiry,fill_count,mature_fill_count,spread_pnl,markout_5s,markout_30s,inventory_pnl,unexplained_pnl,edge_pnl,transition,would_halt,breaker_mode,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -90,8 +92,9 @@ export class Ledger{
       const b=context.book?.venue===f.venue&&context.book?.marketId===f.marketId?context.book:undefined;
       const bid=b?.bids[0]?.price,ask=b?.asks[0]?.price,end=context.contract?.windowEndMs;
       const age=(at:number|undefined)=>at===undefined?null:f.atMs-at;
-      this.db.prepare("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id,f.atMs,f.venue,f.marketId,f.side,f.qty,f.price,fair,String(notional(f.price,f.qty)),f.orderId,context.contract?.windowStartMs??null,end??null,end===undefined?null:(end-f.atMs)/1000,context.fairAtMs??null,age(context.fairAtMs),b?.atMs??null,age(b?.atMs),bid??null,ask??null,bid===undefined||ask===undefined?null:(bid+ask)/2,context.quoteCreatedAtMs??null,age(context.quoteCreatedAtMs));
+      const model=context.pricing;
+      this.db.prepare("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms,sigma_1s,brti_price,strike,tau_eff,model_df) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(id,f.atMs,f.venue,f.marketId,f.side,f.qty,f.price,fair,String(notional(f.price,f.qty)),f.orderId,context.contract?.windowStartMs??null,end??null,end===undefined?null:(end-f.atMs)/1000,context.fairAtMs??null,age(context.fairAtMs),b?.atMs??null,age(b?.atMs),bid??null,ask??null,bid===undefined||ask===undefined?null:(bid+ask)/2,context.quoteCreatedAtMs??null,age(context.quoteCreatedAtMs),model?.sigma1s??null,model?.brtiPrice??null,model?.strike??null,model?.tauEff??null,model?.modelDf??null);
       const direction=f.side==="BID"?1n:-1n;
       const attribution={venue:f.venue,market:f.marketId,fillId:id};
       this.addPnl(id+":spread",f.atMs,"spread_pnl",direction*BigInt(fair-f.price)*BigInt(f.qty),attribution);

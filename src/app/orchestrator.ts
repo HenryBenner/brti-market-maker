@@ -23,7 +23,7 @@ import {digitalFair} from "../pricing/twap-digital-model.js";
 import {ToxicityGuard,FlowZScore} from "../risk/toxicity-guard.js";
 import {CapitalAllocator} from "../risk/capital-allocator.js";
 import {OrderRegistry} from "../oms/order-registry.js";
-import {Ledger} from "../accounting/ledger.js";
+import {Ledger,type PricingTelemetry} from "../accounting/ledger.js";
 import {startupConfig} from "../accounting/paper-breaker.js";
 import {MicrostructureReplay,type ReplayEvent} from "../sim/microstructure-replay.js";
 import {CrossVenueMM} from "../strategy/cross-venue-mm.js";
@@ -122,7 +122,7 @@ export class PaperEngine{
   private readonly capital:CapitalAllocator;
   private readonly guard:ToxicityGuard;
   private readonly strategy:IQuotingStrategy;private fillCount=0;private quoteCount=0;
-  private fair=new Map<string,{probability:number;varianceSeconds:number}>();private fairAtMs?:number;
+  private fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();private fairAtMs?:number;
   private started=false;
   constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger,private readonly settings:PaperSettings=paperSettings('replay',{})!){
     this.sim=new MicrostructureReplay(settings.cancelLatencyMs,settings.placeLatencyMs,settings.fillModel);
@@ -147,12 +147,13 @@ export class PaperEngine{
     if(this.started)this.guard.watchdog(now,required);
     const byClose=new Map<number,CanonicalContract[]>();
     for(const c of this.contracts){if(c.windowEndMs<=now||c.windowStartMs>now)continue;const g=byClose.get(c.windowEndMs)??[];g.push(c);byClose.set(c.windowEndMs,g);}
-    const fair=new Map<string,{probability:number;varianceSeconds:number}>();
+    const fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();
     for(const [end,cs] of byClose){try{
       const s=this.oracle.snapshot(now,end),tau=(end-now)/1000;
       const input={...s,tau,df:this.profile.quantileDf};
       if(cs[0].kind==="UP_DOWN"){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
       else for(const [id,f] of structuralSurface(cs,input,this.books,now,this.profile.maxFeedAgeMs))fair.set(id,f);
+      for(const c of cs){const f=fair.get(c.id);if(f)f.pricing={sigma1s:input.sigma1s,brtiPrice:input.spot,strike:Number(c.strike),tauEff:f.varianceSeconds,modelDf:input.df};}
     }catch{if(this.started)this.guard.halt("pricing feed or window invalid");}}
     if(fair.size){this.started=true;this.fair=fair;this.fairAtMs=now;}
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;this.guard.inspect(now,f.probability,(c.windowEndMs-now)/1000,latestZ,e.kind==="spot"&&e.tick.depleted,c.id);}
@@ -164,7 +165,7 @@ export class PaperEngine{
       const f=this.sim.fills[this.fillCount],q=this.quotes.get(f.id);if(!q)throw new Error("unknown simulated order");
       const mark=this.fair.get(q.contract.id),fairInt=price(Math.round((mark?.probability??q.price/10000)*10000));
       const ev={venue:q.contract.venue,marketId:q.contract.marketId,orderId:f.id,fillId:f.id+":"+this.fillCount,side:q.side,price:f.price,qty:f.qty,fee:0n,atMs:f.atMs};
-      this.ledger.recordFill(ev,fairInt,{contract:q.contract,fairAtMs:mark?this.fairAtMs:undefined,book:this.books.get(marketKey(q.contract.venue,q.contract.marketId)),quoteCreatedAtMs:this.registry.get(f.id)?.createdMs});this.registry.applyFill(ev);
+      this.ledger.recordFill(ev,fairInt,{contract:q.contract,fairAtMs:mark?this.fairAtMs:undefined,pricing:mark?.pricing,book:this.books.get(marketKey(q.contract.venue,q.contract.marketId)),quoteCreatedAtMs:this.registry.get(f.id)?.createdMs});this.registry.applyFill(ev);
       this.capital.fill(f.id,notional(q.side==="BID"?q.price:complement(q.price),f.qty));
       const direction=q.side==="BID"?1:-1,market=marketKey(q.contract.venue,q.contract.marketId);
       this.net.set(q.contract.id,qty((this.net.get(q.contract.id)??0)+direction*f.qty));

@@ -80,3 +80,10 @@ test("PolyUS propagates subscription and downstream errors instead of swallowing
   assert.deepEqual(second.reasons,["PolyUS market frame error: accounting invariant"]);
   assert.equal(second.ws.closed,1);
 });
+test("PolyUS taker-side conflict is diagnostic only; absent side still parses",t=>{
+  const logs=t.mock.method(console,"log",()=>{});
+  const print={...captured.trade,marketSlug:"taker-conflict",taker:{...captured.trade.taker,side:"ORDER_SIDE_BUY"}};
+  assert.equal(polyTrade({trade:print},100)?.restingSide,"BID");
+  assert.equal(polyTrade({trade:{...print,taker:undefined}},100)?.restingSide,"BID");
+  assert.equal(logs.mock.calls.filter(c=>String(c.arguments[0]).includes("PolyUS maker/taker direction conflict")).length,1);
+});

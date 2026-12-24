@@ -29,20 +29,26 @@ export type SpotSource="coinbase"|"kraken"|"binance";
 export interface SpotTick { source:SpotSource; atMs:number; bid:number; ask:number; bidQty:number; askQty:number; signedFlow:number; depleted:boolean }
 export class OracleState{
   private brti?:BrtiTick;private seconds=new Map<number,number>();
-  private spots=new Map<SpotSource,SpotTick>();private returns:number[]=[];private previousSecond?:number;
-  private lastSecondMs=-Infinity;private lastSecondReceivedMs=-Infinity;
-  reset(){this.brti=undefined;this.spots.clear();this.seconds.clear();this.returns=[];this.previousSecond=undefined;this.lastSecondMs=-Infinity;this.lastSecondReceivedMs=-Infinity;}
+  private spots=new Map<SpotSource,SpotTick>();private returns:{atMs:number;value:number}[]=[];private previousSecond?:number;private previousSecondMs?:number;
+  private lastSecondMs=-Infinity;private lastSecondReceivedMs=-Infinity;private lastSampleMs=-Infinity;
+  reset(){this.resetGap();this.seconds.clear();this.returns=[];this.lastSampleMs=-Infinity;}
+  private prune(now:number){while(this.returns.length&&(this.returns.length>120||now-this.returns[0].atMs>180000))this.returns.shift();while(this.seconds.size&&now-this.seconds.keys().next().value!>180000)this.seconds.delete(this.seconds.keys().next().value!);}
+  // Require fresh feeds and do not bridge an outage. Retain recent valid returns and aligned settlement ticks.
+  resetGap(){this.brti=undefined;this.spots.clear();this.previousSecond=undefined;this.previousSecondMs=undefined;this.lastSecondMs=-Infinity;this.lastSecondReceivedMs=-Infinity;}
   ingestBrti(t:BrtiTick){
     if(t.hz===5&&(!this.brti||t.atMs>=this.brti.atMs))this.brti=t;
-    if(t.hz===1&&t.atMs>this.lastSecondMs){
+    if(t.hz===1&&t.atMs>this.lastSampleMs){
+      this.lastSampleMs=t.atMs;
       this.lastSecondMs=t.atMs;this.lastSecondReceivedMs=t.receivedMs;this.seconds.set(Math.floor(t.atMs/1000)*1000,t.value);
-      if(this.previousSecond)this.returns.push(Math.log(t.value/this.previousSecond));
-      if(this.returns.length>120)this.returns.shift();this.previousSecond=t.value;
+      const dt=this.previousSecondMs===undefined?NaN:(t.atMs-this.previousSecondMs)/1000;
+      if(this.previousSecond&&dt>0&&dt<=10)this.returns.push({atMs:t.atMs,value:Math.log(t.value/this.previousSecond)/Math.sqrt(Math.max(1,dt))});
+      this.previousSecond=t.value;this.previousSecondMs=t.atMs;this.prune(t.atMs);
       while(this.seconds.size>180)this.seconds.delete(this.seconds.keys().next().value!);
     }
   }
   ingestSpot(t:SpotTick){if(t.bid<=0||t.ask<=t.bid||t.bidQty<0||t.askQty<0||!Number.isFinite(t.signedFlow))throw new Error("invalid spot tick");this.spots.set(t.source,t);}
   diagnostics(now:number){
+    this.prune(now);
     const age=(at:number|undefined)=>at!==undefined&&Number.isFinite(at)?now-at:null;
     return {maxAgeMs:1500,brti5SourceAgeMs:age(this.brti?.atMs),brti5ReceivedAgeMs:age(this.brti?.receivedMs),
       brti1SourceAgeMs:age(this.lastSecondMs),brti1ReceivedAgeMs:age(this.lastSecondReceivedMs),
@@ -50,6 +56,7 @@ export class OracleState{
       volatilitySamples:this.returns.length,volatilitySamplesRequired:20};
   }
   snapshot(now:number,endMs:number,beta=0.5){
+    this.prune(now);
     if(!this.brti||now-this.brti.receivedMs>1500||now-this.brti.atMs>1500)throw new Error("stale BRTI");
     const fresh=[...this.spots.values()].filter(s=>now-s.atMs<=1500);
     const stale=(["coinbase","kraken"] as const).filter(source=>!fresh.some(s=>s.source===source));
@@ -58,8 +65,8 @@ export class OracleState{
     if(this.returns.length<20)throw new Error("volatility warmup");
     const leads=fresh.filter(s=>s.source!=="binance").map(s=>(s.bid+s.ask)/2);
     const lead=leads.reduce((a,b)=>a+b,0)/leads.length;
-    const mean=this.returns.reduce((a,b)=>a+b,0)/this.returns.length;
-    const sigma=Math.sqrt(this.returns.reduce((a,b)=>a+(b-mean)**2,0)/(this.returns.length-1));
+    const mean=this.returns.reduce((a,b)=>a+b.value,0)/this.returns.length;
+    const sigma=Math.sqrt(this.returns.reduce((a,b)=>a+(b.value-mean)**2,0)/(this.returns.length-1));
     const ticks=[...this.seconds].filter(([at])=>at>endMs-60_000&&at<=Math.min(now,endMs)).sort((a,b)=>a[0]-b[0]);
     const expected=Math.max(0,Math.min(60,Math.floor((now-(endMs-60_000))/1000)));
     if(expected>0&&(ticks.length!==expected||ticks.some(([at],i)=>at!==endMs-60_000+(i+1)*1000)))throw new Error("missing aligned settlement ticks");
