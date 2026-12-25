@@ -95,7 +95,7 @@ test('session cap is permanent, includes previous windows and fees, and ignores 
 test('account mismatch during cooldown halts permanently; subsequent failed reconciliations stay quiet',async t=>{
   const h=harness();t.after(()=>h.ledger.close());await h.adverse();await h.m.reconcile();
   const read=h.transport.accounts;h.transport.accounts=async()=>{const xs=await read();xs[0].positions=[];return xs;};
-  h.at(1020000);h.m.track([h.next]);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();assert(h.m.halted);assert.match(h.m.reason!,/account position missing/);
+  h.at(1500000);h.m.track([h.next]);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();assert(h.m.halted);assert.match(h.m.reason!,/account position missing/);
   for(let i=0;i<3;i++)assert.equal(await h.m.reconcile(),false);
   assert.equal(h.logs.filter(s=>s.startsWith('Account reconciliation failed')).length,1);
   assert.equal(h.logs.filter(s=>s.startsWith('HALTED:')).length,1);

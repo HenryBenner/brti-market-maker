@@ -114,20 +114,21 @@ for(const venue of ['kalshi','polymarket-us'] as const){
     h.at(h.c.windowEndMs);
     assert.equal(await h.m.reconcile(settle),false);assert(!h.m.halted);
     h.at(h.c.windowEndMs+8000);assert.equal(await h.m.reconcile(settle),false);assert(!h.m.halted);
+    h.at(h.c.windowEndMs+124108);assert.equal(await h.m.reconcile(settle),false);assert(!h.m.halted);
     assert.equal(h.emergencies(),0);assert(h.m.hasExposure(h.c));assert.equal(h.m.venueNet.get(h.key),100);assert.equal(h.m.capital.available(venue),available);
     const logs=h.logs.filter(s=>s.startsWith('Deferring expired position pending settlement '));
     assert.equal(logs.length,1);
     assert.deepEqual(JSON.parse(logs[0].slice(logs[0].indexOf('{'))),{venue,market:h.c.marketId,ledgerNetYes:100,expiredAgeMs:0});
-    h.at(h.c.windowEndMs+30000);outcome=true;h.balance(100620000n);
+    h.at(h.c.windowEndMs+300000);outcome=true;h.balance(100620000n);
     assert.equal(await h.m.reconcile(settle),true);assert(!h.m.halted);assert(!h.m.hasExposure(h.c));assert.equal(h.m.venueNet.get(h.key),0);
     assert.equal(h.m.capital.available(venue),100620000n);
   });
-  test(venue+' explicitly zero expired position has a strict 120s grace deadline',async t=>{
+  test(venue+' explicitly zero expired position has a strict 600s grace deadline',async t=>{
     const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');h.positions([h.position(0)]);
-    const available=h.m.capital.available(venue);h.at(h.c.windowEndMs+119999);
+    const available=h.m.capital.available(venue);h.at(h.c.windowEndMs+599999);
     assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);assert.equal(h.m.capital.available(venue),available);
-    h.at(h.c.windowEndMs+120000);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
-    assert(h.m.halted);assert.equal(h.emergencies(),1);assert.match(h.m.reason!,/position discrepancy .*\(ledger=100, venue=0, lastFillAgeMs=1019000, expiredAgeMs=120000\)/);
+    h.at(h.c.windowEndMs+600000);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert(h.m.halted);assert.equal(h.emergencies(),1);assert.match(h.m.reason!,/position discrepancy .*\(ledger=100, venue=0, lastFillAgeMs=1499000, expiredAgeMs=600000\)/);
     assert.equal(h.logs.filter(s=>s.startsWith('Deferring expired position pending settlement')).length,1);
   });
   test(venue+' active missing position just before expiration remains fail-closed',async t=>{

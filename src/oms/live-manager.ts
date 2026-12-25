@@ -36,7 +36,7 @@ export interface LiveTransport {
 const isTerminal=(o:OrderState)=>['FILLED','CANCELED','REJECTED','EXPIRED'].includes(o.status);
 const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+':'+q.side;
 const POSITION_READ_LAG_MS=5000; // Same bounded grace as fresh order-status 404s.
-const EXPIRED_POSITION_GRACE_MS=120000; // Bounded from the actual market close, never extended by a fill.
+const EXPIRED_POSITION_GRACE_MS=600_000; // Bounded from the actual market close, never extended by a fill.
 class PositionDiscrepancyError extends Error{
   readonly diagnosticKey:string;
   constructor(reason:string,ledgerNetYes:number,venueNetYes:number,lastFillAgeMs:number|null,expiredAgeMs?:number){
