@@ -1,6 +1,7 @@
 /** Runtime-only readiness gates. Pricing and market book freshness are checked by QuotePlanner. */
 export interface RuntimeQuoteState{
   stopping:boolean;managerHalted:boolean;haltReason?:string;guardHalted:boolean;
+  adverseSelectionCooldownUntil?:number;
   marketFailure:boolean;marketFailureReason?:string;feedFailure:boolean;feedFailureReason?:string;
   privateReady:boolean;live:boolean;discoveryAgeMs:number;accountAgeMs:number;maintenance:boolean;kalshiMaintenance?:boolean;maintenanceRecovery?:boolean;kalshiStatusUnknown?:boolean;
 }
@@ -8,6 +9,7 @@ export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
   const reasons:string[]=[];
   if(s.stopping)reasons.push('operator shutdown');
   if(s.managerHalted)reasons.push('manager halted: '+(s.haltReason??'unknown reason'));
+  if(s.adverseSelectionCooldownUntil!==undefined)reasons.push('adverse selection cooldown until '+new Date(s.adverseSelectionCooldownUntil).toISOString()+' (awaiting clean rollover reconciliation)');
   if(s.guardHalted)reasons.push('toxicity guard halted');
   if(s.marketFailure)reasons.push('market connection failed: '+(s.marketFailureReason??'unknown reason'));
   if(s.feedFailure)reasons.push('pricing feed failed: '+(s.feedFailureReason??'unknown reason'));

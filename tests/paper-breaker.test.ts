@@ -72,7 +72,7 @@ function seedNegative(l:Ledger,c=contract(),count=30){
   for(let i=0;i<count;i++)l.recordFill({venue:c.venue,marketId:c.marketId,orderId:"o",fillId:String(i),side:"BID",price:price(4900),qty:qty(100),fee:0n,atMs:1000},price(5000),{contract:c});
   l.markout(c.venue,c.marketId,price(4500),31000);
 }
-test("default paper halt retains the mature-fill gate; live ignores observe and retains its hard halt",async t=>{
+test("default paper halt retains the mature-fill gate; live ignores observe and enters its cooldown",async t=>{
   const {ledger:l,db}=database(t),c=contract();
   assert.equal(paperBreakerMode("paper",{}),"halt");assert.throws(()=>paperBreakerMode("paper",{PAPER_BREAKER_MODE:"typo"}));
   assert.equal(paperBreakerMode("live",{PAPER_BREAKER_MODE:"observe"}),"halt");assert.equal(paperBreakerMode("live",{PAPER_BREAKER_MODE:"typo"}),"halt");
@@ -88,7 +88,7 @@ test("default paper halt retains the mature-fill gate; live ignores observe and 
   breaker.evaluate(40000,[c],r=>{halted=r;});assert.match(halted,/negative spread plus 30s markout/);
   assert.equal(db.prepare("SELECT would_halt FROM breaker_events WHERE scope='combined' AND transition='breaker_armed'").get()!.would_halt,1);
   const previous=process.env.PAPER_BREAKER_MODE;process.env.PAPER_BREAKER_MODE="observe";
-  try{await m.reconcile();await m.waitEmergency();assert(m.halted);assert.match(m.reason!,/negative spread plus 30s markout/);assert.equal(emergencies,1);}
+  try{assert.equal(await m.reconcile(),false);assert(!m.halted);assert.equal(m.adverseSelectionCooldownUntil,900000);assert.equal(emergencies,0);}
   finally{if(previous===undefined)delete process.env.PAPER_BREAKER_MODE;else process.env.PAPER_BREAKER_MODE=previous;}
 });
 test("run config records effective startup settings exactly once",t=>{

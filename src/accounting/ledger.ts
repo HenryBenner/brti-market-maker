@@ -32,6 +32,7 @@ export interface BreakerEvent{
 const emptyPnl=():PnlSummary=>Object.fromEntries(buckets.map(k=>[k,0n])) as PnlSummary;
 export class Ledger{
   private readonly db:DatabaseSync;
+  private markedNet=0n;
   constructor(path:string){
     if(path!==":memory:")mkdirSync(dirname(path),{recursive:true});
     this.db=new DatabaseSync(path);this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
@@ -72,18 +73,21 @@ export class Ledger{
       }
       this.db.exec("CREATE INDEX IF NOT EXISTS pnl_time ON pnl(at_ms); CREATE INDEX IF NOT EXISTS pnl_market_time ON pnl(venue,market,at_ms); CREATE INDEX IF NOT EXISTS pnl_bucket_time ON pnl(bucket,at_ms); CREATE INDEX IF NOT EXISTS fills_time ON fills(at_ms); CREATE INDEX IF NOT EXISTS fills_venue_time ON fills(venue,at_ms); CREATE INDEX IF NOT EXISTS breaker_events_time ON breaker_events(at_ms);");
     });
+    const s=this.summary();this.markedNet=s.spread_pnl+s.inventory_pnl+s.fees_pnl;
   }
   close(){this.db.close();}
   record(id:string,kind:string,atMs:number,payload:unknown){return this.db.prepare("INSERT OR IGNORE INTO events VALUES(?,?,?,?)").run(id,kind,atMs,safeJson(payload)).changes!==0;}
   order(state:OrderState){this.record(state.contract.venue+":"+state.clientId+":"+state.updatedMs+":"+state.status+":"+state.remaining+":"+state.venueOrderId,"order",state.updatedMs,state);}
-  addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt,attribution:PnlAttribution={}){return this.db.prepare("INSERT OR IGNORE INTO pnl(id,at_ms,bucket,amount,venue,market,fill_id) VALUES(?,?,?,?,?,?,?)").run(id,atMs,bucket,String(amount),attribution.venue??null,attribution.market??null,attribution.fillId??null).changes!==0;}
+  addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt,attribution:PnlAttribution={}){const inserted=this.db.prepare("INSERT OR IGNORE INTO pnl(id,at_ms,bucket,amount,venue,market,fill_id) VALUES(?,?,?,?,?,?,?)").run(id,atMs,bucket,String(amount),attribution.venue??null,attribution.market??null,attribution.fillId??null).changes!==0;if(inserted&&(bucket==="spread_pnl"||bucket==="inventory_pnl"||bucket==="fees_pnl"))this.markedNet+=amount;return inserted;}
+  /** Realized plus marked PnL, excluding diagnostic markouts (which would double-count moves). */
+  netPnl(){return this.markedNet;}
   recordRunConfig(c:RunConfig){const bool=(v:boolean|undefined)=>v===undefined?null:Number(v);return this.db.prepare("INSERT OR IGNORE INTO run_config(id,started_at_ms,mode,profile,kalshi_k_vol_int,kalshi_tox_buffer_int,poly_k_vol_int,poly_tox_buffer_int,paper_breaker_mode,paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,poly_quote_cancel_lead_ms,gamma_protect_wings) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode,c.paperFillModel??null,c.paperPlaceLatencyMs??null,c.paperCancelLatencyMs??null,bool(c.paperTrackBankroll),bool(c.paperHardExpiryCutoff),c.quoteCancelLeadMs??null,c.polyQuoteCancelLeadMs??null,bool(c.gammaProtectWings)).changes!==0;}
   recordBreakerEvent(e:BreakerEvent){
     const s=e.snapshot,p=s.pnl;
     return this.db.prepare("INSERT INTO breaker_events(at_ms,scope,venue,market_id,window_start_ms,window_end_ms,seconds_to_expiry,fill_count,mature_fill_count,spread_pnl,markout_5s,markout_30s,inventory_pnl,unexplained_pnl,edge_pnl,transition,would_halt,breaker_mode,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(e.atMs,e.scope,e.venue??null,e.marketId??null,e.windowStartMs??null,e.windowEndMs??null,e.secondsToExpiry??null,s.fillCount,s.matureFillCount,String(p.spread_pnl),String(p.markout_5s),String(p.markout_30s),String(p.inventory_pnl),String(p.unexplained_pnl),String(p.spread_pnl+p.markout_30s),e.transition,Number(e.wouldHalt),e.breakerMode,e.reason);
   }
-  transaction<T>(fn:()=>T):T{this.db.exec("BEGIN IMMEDIATE");try{const r=fn();this.db.exec("COMMIT");return r;}catch(e){this.db.exec("ROLLBACK");throw e;}}
+  transaction<T>(fn:()=>T):T{const before=this.markedNet;this.db.exec("BEGIN IMMEDIATE");try{const r=fn();this.db.exec("COMMIT");return r;}catch(e){this.markedNet=before;this.db.exec("ROLLBACK");throw e;}}
   recordFill(f:FillEvent,fair:PriceInt,context:FillContext={}):boolean{
     if(f.qty<=0)throw new Error("invalid execution quantity");
     const id=f.venue+":"+f.fillId;
@@ -148,9 +152,23 @@ export class Ledger{
     const {count}=this.db.prepare("SELECT COUNT(*) AS count FROM fills f JOIN pnl p ON p.id=f.id||':markout_30s' AND p.bucket='markout_30s' WHERE f.at_ms>=? AND p.at_ms>=?"+filter.sql).get(since,since,...filter.params) as {count:number};
     return count;
   }
-  circuitBreaker(since:number,threshold=5_000_000n,minMarkoutFills=DEFAULT_MIN_MARKOUT_FILLS){
+  integrityBreaker(since:number,threshold=5_000_000n){
     const s=this.summary(since),volume=this.rollingVolume(since),unexplained=s.unexplained_pnl<0n?-s.unexplained_pnl:s.unexplained_pnl;
-    const reasons:string[]=[];if(unexplained>threshold||(volume>0n&&unexplained*100n>volume*2n))reasons.push("unexplained PnL");
+    return unexplained>threshold||(volume>0n&&unexplained*100n>volume*2n)?["unexplained PnL"]:[];
+  }
+  /** After a cooldown, exclude late markouts belonging to the paused window's fills. */
+  adverseSelectionSnapshot(since:number,resetAt?:number):ScopeSnapshot{
+    if(resetAt===undefined)return this.scopeSnapshot(since);
+    const start=Math.max(since,resetAt),snapshot=this.scopeSnapshot(start);
+    for(const bucket of ["spread_pnl","markout_5s","markout_30s"] as const)snapshot.pnl[bucket]=0n;
+    const cohort="(f.at_ms>=? AND (f.window_end_ms IS NULL OR f.window_end_ms>?))";
+    for(const row of this.db.prepare("SELECT p.bucket,p.amount FROM pnl p LEFT JOIN fills f ON f.id=p.fill_id WHERE p.at_ms>=? AND p.bucket IN ('spread_pnl','markout_5s','markout_30s') AND (f.id IS NULL OR "+cohort+")").all(start,start,resetAt))snapshot.pnl[row.bucket as Bucket]+=BigInt(String(row.amount));
+    snapshot.fillCount=Number(this.db.prepare("SELECT COUNT(*) AS count FROM fills f WHERE "+cohort).get(start,resetAt)!.count);
+    snapshot.matureFillCount=Number(this.db.prepare("SELECT COUNT(*) AS count FROM fills f JOIN pnl p ON p.id=f.id||':markout_30s' AND p.bucket='markout_30s' WHERE p.at_ms>=? AND "+cohort).get(start,start,resetAt)!.count);
+    return snapshot;
+  }
+  circuitBreaker(since:number,threshold=5_000_000n,minMarkoutFills=DEFAULT_MIN_MARKOUT_FILLS){
+    const s=this.summary(since),reasons=this.integrityBreaker(since,threshold);
     if(s.spread_pnl+s.markout_30s<0n){
       // Only distinct fills inside the rolling window with a recorded 30s markout qualify.
       if(this.markoutSampleSize(since)>=minMarkoutFills)reasons.push("negative spread plus 30s markout");

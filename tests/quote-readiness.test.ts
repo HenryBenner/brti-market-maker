@@ -12,6 +12,10 @@ test('accounting halt alone blocks quotes even with healthy feeds and is identif
   assert.deepEqual(runtimeQuoteBlocks({...good,managerHalted:true,haltReason:'paper accounting circuit breaker: negative spread plus 30s markout'}),['manager halted: paper accounting circuit breaker: negative spread plus 30s markout']);
   assert.deepEqual(runtimeQuoteBlocks({...good,accountAgeMs:20000}),[]); // Paper has no account freshness requirement.
 });
+test('adverse selection cooldown blocks quoting until explicitly cleared, without a manager halt',()=>{
+  assert.deepEqual(runtimeQuoteBlocks({...good,live:true,adverseSelectionCooldownUntil:900000}),['adverse selection cooldown until 1970-01-01T00:15:00.000Z (awaiting clean rollover reconciliation)']);
+  assert.deepEqual(runtimeQuoteBlocks({...good,live:true}),[]);
+});
 test('runtime diagnostics distinguish socket, discovery, maintenance and live account failures',()=>{
   assert.deepEqual(runtimeQuoteBlocks({...good,live:true,guardHalted:true,marketFailure:true,marketFailureReason:'PolyUS closed',feedFailure:true,feedFailureReason:'BRTI disconnected',privateReady:false,discoveryAgeMs:60000,accountAgeMs:15000,maintenance:true}),[
     'toxicity guard halted','market connection failed: PolyUS closed','pricing feed failed: BRTI disconnected','private account feeds not ready','market discovery stale (60s)','account reconciliation stale (15s)','PolyUS maintenance window'
