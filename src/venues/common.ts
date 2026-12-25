@@ -58,7 +58,7 @@ export function configuredBucket(prefix:string,defaults:readonly [number,number,
 }
 export type Sender = (method:string,path:string,body?:unknown,urgent?:RequestPriority,cost?:number)=>Promise<unknown>;
 export class HttpError extends Error {
-  constructor(readonly status:number,readonly method:string,readonly path:string,readonly retryAfterMs?:number,readonly code?:string,readonly details?:string,readonly serverMessage?:string){super(method+" "+path.split("?")[0]+" failed ("+status+")"+(serverMessage?": "+serverMessage:"")+(details?": "+details:""));}
+  constructor(readonly status:number,readonly method:string,readonly path:string,readonly retryAfterMs?:number,readonly code?:string,readonly details?:string,readonly serverMessage?:string,readonly simpleError=false){super(method+" "+path.split("?")[0]+" failed ("+status+")"+(serverMessage?": "+serverMessage:"")+(details?": "+details:""));}
 }
 export type ReadContext={venue:'kalshi'|'polymarket-us';market?:string;operation:'settlement'|'discovery'|'account'|'order-status'|'exchange-status'};
 export class VenueReadError extends Error{
@@ -97,11 +97,11 @@ export function rateLimitDelay(headers:Headers,now=Date.now()):number|undefined{
   const delay=(raw:string|null,allowDate:boolean)=>{if(raw===null)return undefined;const n=Number(raw);if(Number.isFinite(n)&&n>=0)return Math.max(0,n>1e12?n-now:n>1e9?n*1000-now:n*1000);if(allowDate){const t=Date.parse(raw);if(Number.isFinite(t))return Math.max(0,t-now);}return undefined;};
   const a=delay(retry,true),b=delay(reset,false);return a===undefined?b:b===undefined?a:Math.max(a,b);
 }
-export async function rateLimited(bucket:TokenBucket,cost:number,priority:RequestPriority,retry429:boolean,send:()=>Promise<unknown>,baseBackoffMs=100){
+export async function rateLimited(bucket:TokenBucket,cost:number,priority:RequestPriority,retry429:boolean,send:()=>Promise<unknown>,baseBackoffMs=100,shouldBackoff:(e:HttpError)=>boolean=()=>true){
   for(let attempt=0;;attempt++){
     if(!bucket.tryTake(cost,priority))await bucket.take(cost,priority);
     try{return await send();}catch(e){
-      if(!retry429||!(e instanceof HttpError)||e.status!==429||attempt>=2)throw e;
+      if(!retry429||!(e instanceof HttpError)||e.status!==429||attempt>=2||!shouldBackoff(e))throw e;
       const delay=Math.max(baseBackoffMs*2**attempt,e.retryAfterMs??0);if(delay>5000)throw e;
       await sleep(delay);
     }
@@ -116,9 +116,9 @@ export async function requestJson(fetcher:typeof fetch,url:string,method:string,
   try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null));throw e;}
   const ack=actionClock();if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status));
   if(!result.ok||(path==='/trade-api/v2/exchange/status'&&result.status!==200)||(method==='POST'&&path==='/trade-api/v2/portfolio/events/orders/batched'&&result.status!==201)){
-    let code:string|undefined,details:string|undefined,message:string|undefined;
-    try{const raw=object(await result.json()),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')message=e.message;if(typeof e.details==='string')details=e.details;}catch{/* status alone is authoritative */}
-    throw new HttpError(result.status,method,new URL(url).pathname,rateLimitDelay(result.headers),code,details,message);
+    let code:string|undefined,details:string|undefined,message:string|undefined,simpleError=false;
+    try{const raw=object(await result.json()),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;const errorFields=new Set(['status','statusCode','code','message','details','error']),plain=(x:Record<string,unknown>,outer=false)=>Object.entries(x).every(([k,v])=>errorFields.has(k)&&(v==null||typeof v==='string'||typeof v==='number'&&(!['status','statusCode'].includes(k)||v===result.status)||outer&&k==='error'&&v===e));simpleError=plain(raw,true)&&plain(e);if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')message=e.message;else if(typeof e.error==='string')message=e.error;if(typeof e.details==='string')details=e.details;}catch{/* status alone is authoritative */}
+    throw new HttpError(result.status,method,new URL(url).pathname,rateLimitDelay(result.headers),code,details,message,simpleError);
   }
   const text=await result.text();return text?JSON.parse(text):null;
 }

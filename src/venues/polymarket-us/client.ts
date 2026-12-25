@@ -1,3 +1,5 @@
+import {isPolyProcessingDelay} from './processing-delay.js';
+import {logThrottled} from '../../core/logger.js';
 import { PolyAuth } from "./auth.js";
 import { requestJson,configuredBucket,rateLimited,object,string,type RequestPriority } from "../common.js";
 import type {LatencyObserver} from '../../core/action-latency.js';
@@ -20,7 +22,10 @@ export class PolyClient{
     return rateLimited(this.rate,cost,urgent,this.allowWrites&&(method==="GET"||!!urgent),()=>{
       if(this.blocked&&method!=="GET"&&!urgent)throw new Error("PolyUS placements blocked by emergency halt");
       return requestJson(this.fetcher,"https://api.polymarket.us"+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'polymarket-us',observe:this.latency}:undefined);
-    },1000);
+    },1000,e=>method==="GET"||!isPolyProcessingDelay(e)).catch(e=>{
+      if(method!=="GET"&&isPolyProcessingDelay(e))logThrottled("PolyUS exchange processing delay (not rate limit)",path.split("?")[0],{method,path:path.split("?")[0],status:e.status},5000);
+      throw e;
+    });
   };
   async positions():Promise<unknown>{
     // Same V1 portfolio endpoint as the SDK, using the shared authenticated pool and rate limiter.

@@ -7,6 +7,7 @@ import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
 import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
 import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,type HttpError} from '../venues/common.js';
+import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 import type {StrategySettings} from '../config/strategy.js';
 import {QuoteMotion,inventoryRoom,capQuote} from '../risk/quote-controls.js';
@@ -66,7 +67,7 @@ export class LiveManager{
   private readonly unknownObs=new Map<string,OrderObservation>();private readonly placing=new Set<Venue>();private readonly cancelling=new Map<string,Promise<unknown>>();
   private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
   private readonly sideEpoch:Record<Side,number>={BID:0,ASK:0};
-  private readonly postOnlyRejected=new Set<string>();private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
+  private readonly definiteRejected=new Set<string>();private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
   private readonly haltedReconcileErrors=new Set<string>();
   private cooldownUntil?:number;private edgeResetAt?:number;private sessionPnlBaseline=0n;
@@ -199,9 +200,13 @@ export class LiveManager{
         // A rejected cancel/modify is not a terminal order rejection.
       }
       if(obs.marketId!==o.contract.marketId||obs.clientId!==undefined&&obs.clientId!==o.clientId||obs.filled<0||obs.remaining<0||obs.filled>o.qty||obs.filled+obs.remaining>o.qty)throw new Error('order observation mismatch');
-      // An exchange can publish the canceled ID after a definitive post-only rejection.
+      if(obs.processingDelay){
+        if(obs.status==='REJECTED'&&(obs.filled!==0||obs.remaining!==0||o.filled!==0||this.ahead.has(k)))throw new Error('PolyUS processing rejection contradicts execution state');
+        this.report('PolyUS processing-delay execution rejection '+JSON.stringify({venue:obs.venue,orderId:obs.id,market:obs.marketId,status:obs.status}));
+      }
+      // An exchange can publish the canceled ID after a definitive create rejection.
       // Contradictory activity must halt immediately, not be hidden by the terminal-state shortcut.
-      if(this.postOnlyRejected.has(o.clientId)||o.status==='REJECTED'){
+      if(this.definiteRejected.has(o.clientId)||o.status==='REJECTED'){
         if(obs.filled!==0||!['CANCELED','REJECTED'].includes(obs.status))throw new Error('unexpected order state after rejection: '+obs.status);
         return;
       }
@@ -220,14 +225,14 @@ export class LiveManager{
       this.registry.transition(o.clientId,obs.status,this.now());
     }catch(e){const detail=errorDetails(e);this.report('Order reconciliation failed '+JSON.stringify({venue:obs.venue,market:obs.marketId,orderId:obs.id,orderStatus:obs.status,...detail}));this.halt(detail.message);}
   }
-  private rejectPostOnly(q:Quote,e:HttpError){
+  private rejectCreate(q:Quote,e:HttpError){
     const o=this.registry.get(q.clientId)!;
     const key=o.venueOrderId?this.key(q.contract.venue,o.venueOrderId):undefined;
-    if(o.filled!==0||!['PENDING','CANCEL_PENDING','CANCELED','REJECTED'].includes(o.status)||key&&(this.ahead.has(key)||this.bufferedFills.has(key)))throw new Error('post-only rejection contradicts private order activity');
-    this.postOnlyRejected.add(q.clientId);
+    if(o.filled!==0||!['PENDING','CANCEL_PENDING','CANCELED','REJECTED'].includes(o.status)||key&&(this.ahead.has(key)||this.bufferedFills.has(key)))throw new Error('definite create rejection contradicts private order activity');
+    this.definiteRejected.add(q.clientId);
     if(!isTerminal(o))this.registry.transition(q.clientId,'REJECTED',this.now());
     this.capital.release(q.clientId);
-    this.report('Post-only quote rejected; skipping '+JSON.stringify({venue:q.contract.venue,market:q.contract.marketId,price:q.price,clientId:q.clientId,...errorDetails(e)}));
+    this.report((q.contract.venue==='kalshi'?'Post-only quote rejected; skipping ':'PolyUS processing delay rejected quote; skipping until fresh quote tick ')+JSON.stringify({venue:q.contract.venue,market:q.contract.marketId,price:q.price,clientId:q.clientId,...errorDetails(e)}));
   }
   private async placeMany(candidates:readonly Quote[],ready:(q?:Quote)=>boolean){
     const quotes:Quote[]=[],epochs=new Map<string,number>();
@@ -246,11 +251,11 @@ export class LiveManager{
       else{
         const q=quotes[0];
         try{result={accepted:new Map([[q.clientId,await this.transport.place(q)]]),rejected:new Map()};}
-        catch(e){if(venue==='kalshi'&&isKalshiPostOnlyCross(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
+        catch(e){if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
       }
       const {accepted:ids,rejected,failure}=result;
       const clients=new Set(quotes.map(q=>q.clientId));
-      if(new Set(ids.values()).size!==ids.size||[...ids].some(([id,exchange])=>!clients.has(id)||!exchange||rejected.has(id))||[...rejected].some(([id,e])=>!clients.has(id)||venue!=='kalshi'||!isKalshiPostOnlyCross(e,quotes.length>1)))throw new Error('ambiguous batch placement');
+      if(new Set(ids.values()).size!==ids.size||[...ids].some(([id,exchange])=>!clients.has(id)||!exchange||rejected.has(id))||[...rejected].some(([id,e])=>!clients.has(id)||!(venue==='kalshi'?isKalshiPostOnlyCross(e,quotes.length>1):isPolyDefiniteDelayCreate(e,quotes.length>1))))throw new Error('ambiguous batch placement');
       if(!failure&&ids.size+rejected.size!==quotes.length)throw new Error('missing accepted order ID or definite rejection');
       for(const q of quotes){const id=ids.get(q.clientId);if(id)this.registry.acknowledge(q.clientId,id,this.now());}
       for(const q of quotes){const id=ids.get(q.clientId);if(!id)continue;const k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
@@ -258,7 +263,7 @@ export class LiveManager{
       // Preserve accepted IDs before halting a partially ambiguous batch.
       if(failure)throw failure.error;
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
-      for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectPostOnly(q,e);}
+      for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectCreate(q,e);}
       await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
     }catch(e){
       this.report('Order create failed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));

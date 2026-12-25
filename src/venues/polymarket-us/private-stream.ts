@@ -1,4 +1,5 @@
 import {PolySequence} from './sequence.js';
+import {polyProcessingDelayMessage} from './processing-delay.js';
 import {wsReceipt} from '../../core/action-latency.js';
 import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,errorDetails,type SocketFactory } from "../common.js";
@@ -48,7 +49,9 @@ export function parsePolyOrderUpdate(raw:unknown):OrderObservation|undefined{
   const obs=polyOrder(x.order);
   // REPLACE is never enabled in the current OMS. Preserve it for fail-closed handling,
   // and never interpret a modify rejection as cancellation of the original resting order.
-  return {...obs,executionType:obs.executionType??type};
+  // Optional diagnostic text only; never infer a terminal state from the label.
+  const delay=type==="EXECUTION_TYPE_REJECTED"&&[x.text,x.message,x.rejectReason,x.rejectMessage,object(x.order).rejectReason].some(polyProcessingDelayMessage);
+  return {...obs,executionType:obs.executionType??type,...(delay?{processingDelay:true}:{} )};
 }
 function balanceSnapshot(raw:unknown){
   const balances=array(object(raw).balances).map(object);

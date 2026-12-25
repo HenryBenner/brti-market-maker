@@ -5,7 +5,7 @@ import {privateId,privateMoney,privateQty} from './private-schema.js';
 import type {KalshiClient} from './kalshi/client.js';
 import type {PolyClient} from './polymarket-us/client.js';
 import {parsePositionSnapshot} from './polymarket-us/private-stream.js';
-export interface OrderObservation {venue:Venue;id:string;marketId:string;clientId?:string;status:OrderStatus;filled:QtyInt;remaining:QtyInt;executionType?:string}
+export interface OrderObservation {venue:Venue;id:string;marketId:string;clientId?:string;status:OrderStatus;filled:QtyInt;remaining:QtyInt;executionType?:string;processingDelay?:boolean}
 export interface AccountSnapshot {venue:Venue;free:bigint;total:bigint;positions:Position[];orders:OrderObservation[]}
 function kalshiStatus(s:unknown,filled:number):OrderStatus{
   if(s==='resting')return filled?'PARTIAL':'RESTING';if(s==='executed')return 'FILLED';if(s==='canceled')return 'CANCELED';if(s==='pending')return 'PENDING';throw new Error('unsupported Kalshi order status');
