@@ -1,0 +1,110 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {Ledger} from '../src/accounting/ledger.js';
+import {LiveManager,type LiveTransport} from '../src/oms/live-manager.js';
+import {price,qty} from '../src/core/fixed-point.js';
+import type {FillEvent,Position,Venue} from '../src/core/types.js';
+import type {AccountSnapshot,OrderObservation} from '../src/venues/account.js';
+import {HttpError} from '../src/venues/common.js';
+import {contract,quote} from './helpers.js';
+
+function harness(venue:Venue){
+  const l=new Ledger(':memory:'),logs:string[]=[],c=contract(venue,{marketId:'market:one'}),key=venue+':'+c.marketId;
+  let now=1000,emergencies=0,positions:Position[]=[],free=100000000n,total=100000000n;
+  let observation:OrderObservation|undefined;
+  const accounts=():AccountSnapshot[]=>(['kalshi','polymarket-us'] as const).map(v=>({venue:v,free:v===venue?free:100000000n,total:v===venue?total:100000000n,orders:[],positions:v===venue?positions:[]}));
+  const transport:LiveTransport={
+    place:async q=>{observation={venue,id:'oid:'+q.clientId,marketId:c.marketId,clientId:q.clientId,status:'RESTING',filled:qty(0),remaining:q.qty};return observation.id;},
+    cancel:async()=>{},inspect:async()=>observation!,emergency:async()=>{emergencies++;},accounts:async()=>accounts()
+  };
+  const m=new LiveManager(transport,l,500000000n,()=>now,s=>logs.push(s));m.bootstrap(accounts());m.track([c]);
+  async function fill(side:'ASK'|'BID'='ASK',id='first',size=100,fillAt=now){
+    const q=quote(venue,{clientId:id,contract:c,side,price:price(3800),qty:qty(size)});
+    await m.quote([q],()=>true);m.onOrder(observation!);
+    now=fillAt;const f:FillEvent={venue,marketId:c.marketId,orderId:observation!.id,fillId:id,side,price:q.price,qty:qty(100),fee:0n,atMs:now,maker:true};
+    m.onFill(f);observation={...observation!,status:size===100?'FILLED':'PARTIAL',filled:qty(100),remaining:qty(size-100)};return f;
+  }
+  return {l,m,c,key,transport,accounts,logs,fill,at:(ms:number)=>{now=ms;},positions:(p:Position[])=>{positions=p;},balance:(f:bigint,t=f)=>{free=f;total=t;},emergencies:()=>emergencies,position:(n:number,marketId=c.marketId):Position=>({marketId,netYes:qty(n),available:qty(n)})};
+}
+
+for(const venue of ['kalshi','polymarket-us'] as const){
+  test(venue+' fresh ASK fill defers stale position and balance without releasing collateral',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());
+    await h.fill();h.positions([h.position(0)]);h.balance(150000000n);
+    const available=h.m.capital.available(venue);
+    h.at(1203);assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);assert.equal(h.emergencies(),0);
+    assert.equal(h.m.venueNet.get(h.key),-100);assert.equal(h.m.capital.available(venue),available);
+    const log=h.logs.find(s=>s.startsWith('Deferring position discrepancy during async read lag '))!;
+    assert.deepEqual(JSON.parse(log.slice(log.indexOf('{'))),{venue,market:h.c.marketId,ledgerNetYes:-100,venueNetYes:0,lastFillAgeMs:203,missing:false,quantityUnit:'0.01 contract'});
+    h.at(5999);assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);
+    h.at(6000);h.positions([h.position(-100)]);assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);assert.equal(h.m.capital.available(venue),150000000n-620000n);
+  });
+  test(venue+' missing fresh position is deferred, then confirmed normally',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');const available=h.m.capital.available(venue);
+    h.at(1400);assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);assert.equal(h.m.capital.available(venue),available);
+    assert(h.logs.some(s=>s.includes('"missing":true')&&s.includes('"ledgerNetYes":100')&&s.includes('"venueNetYes":0')&&s.includes('"lastFillAgeMs":400')));
+    h.positions([h.position(100)]);h.at(6400);assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+  });
+  test(venue+' exactly 5000ms mismatch hard-halts and duplicate fills cannot renew grace',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());const f=await h.fill();
+    h.positions([h.position(0)]);h.at(5999);h.m.onFill(f);assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);
+    h.at(6000);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.equal(h.m.reason,'position discrepancy '+h.key+' (ledger=-100, venue=0, lastFillAgeMs=5000)');assert(h.m.halted);assert.equal(h.emergencies(),1);
+    h.at(11000);assert.equal(await h.m.reconcile(),false);
+    assert.equal(h.logs.filter(s=>s.startsWith('Account reconciliation failed')).length,1);
+    assert.equal(h.logs.filter(s=>s.startsWith('Post-halt reconciliation issue')).length,0);
+    h.positions([h.position(-100)]);assert.equal(await h.m.reconcile(),false);assert(h.m.halted);
+  });
+  test(venue+' missing position at 5000ms halts with exact quantities and age',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');
+    h.at(6000);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.equal(h.m.reason,'account position missing '+h.key+' (ledger=100, venue=0, lastFillAgeMs=5000)');assert(h.m.halted);
+  });
+  test(venue+' discrepancy without a recent fill is immediately fail-closed',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());h.positions([h.position(100)]);
+    assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.equal(h.m.reason,'position discrepancy '+h.key+' (ledger=0, venue=100, lastFillAgeMs=null)');assert(h.m.halted);
+  });
+  test(venue+' a recent fill cannot hide a different market or venue discrepancy',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');h.positions([h.position(0),h.position(100,'unrelated')]);
+    assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.equal(h.m.reason,'position discrepancy '+venue+':unrelated (ledger=0, venue=100, lastFillAgeMs=null)');assert(h.m.halted);
+    const other=harness(venue);t.after(()=>other.l.close());await other.fill('BID');
+    other.transport.accounts=async()=>other.accounts().map(a=>a.venue===venue?a:{...a,positions:[other.position(100)]});
+    assert.equal(await other.m.reconcile(),false);await other.m.waitEmergency();
+    const sibling=venue==='kalshi'?'polymarket-us':'kalshi';
+    assert.equal(other.m.reason,'position discrepancy '+sibling+':'+other.c.marketId+' (ledger=0, venue=100, lastFillAgeMs=null)');
+  });
+  test(venue+' fresh order-status 404 and position discrepancy can both defer on one tick',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('ASK','partial',200);
+    h.transport.inspect=async()=>{throw new HttpError(404,'GET','/order');};
+    h.positions([h.position(0)]);h.at(1203);
+    assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);
+    assert(h.logs.some(s=>s.startsWith('Deferring order-status 404')));
+    assert(h.logs.some(s=>s.startsWith('Deferring position discrepancy')));
+    assert.equal(h.m.registry.active[0].remaining,100);
+    h.transport.inspect=async()=>({venue,id:'oid:partial',marketId:h.c.marketId,status:'PARTIAL',filled:qty(100),remaining:qty(100)});
+    h.at(6203);h.positions([h.position(-100)]);assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+  });
+  test(venue+' stale position on a closing fill cannot create an unexplained equity halt',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');h.at(2000);await h.fill('ASK','close');
+    h.positions([h.position(100)]);h.balance(80000000n);h.at(2200);
+    assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);assert.equal(h.l.unexplainedPnl(),0n);
+    h.positions([]);h.balance(100000000n);h.at(7000);assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+  });
+  test(venue+' invalid clock age cannot permit a position mismatch',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill();h.positions([h.position(0)]);
+    h.at(999);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.match(h.m.reason!,/lastFillAgeMs=-1/);assert(h.m.halted);
+  });
+  test(venue+' fresh missing position at rollover does not release settlement collateral ahead of verification',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());h.at(880000);await h.fill('BID','late',100,899900);
+    let settlementReads=0;const settle=async()=>{settlementReads++;return true;};
+    const available=h.m.capital.available(venue);h.at(900100);
+    assert.equal(await h.m.reconcile(settle),false);assert(!h.m.halted);assert.equal(settlementReads,0);
+    assert(h.m.hasExposure(h.c));assert.equal(h.m.capital.available(venue),available);
+    h.at(904900);h.balance(100620000n);
+    assert.equal(await h.m.reconcile(settle),true);assert(!h.m.halted);assert.equal(settlementReads,1);assert(!h.m.hasExposure(h.c));
+    assert.equal(h.m.venueNet.get(h.key),0);assert.equal(h.m.capital.available(venue),100620000n);
+  });
+}

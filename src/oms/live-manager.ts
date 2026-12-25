@@ -35,12 +35,21 @@ export interface LiveTransport {
 }
 const isTerminal=(o:OrderState)=>['FILLED','CANCELED','REJECTED','EXPIRED'].includes(o.status);
 const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+':'+q.side;
+const POSITION_READ_LAG_MS=5000; // Same bounded grace as fresh order-status 404s.
+class PositionDiscrepancyError extends Error{
+  readonly diagnosticKey:string;
+  constructor(reason:string,ledgerNetYes:number,venueNetYes:number,lastFillAgeMs:number|null){
+    const diagnosticKey=reason+' (ledger='+ledgerNetYes+', venue='+venueNetYes;
+    super(diagnosticKey+', lastFillAgeMs='+lastFillAgeMs+')');this.diagnosticKey=diagnosticKey;
+  }
+}
 /** Dedicated-account OMS. Private executions are the only source of fill quantity/fee; REST confirms order state. */
 export class LiveManager{
   readonly registry:OrderRegistry;readonly capital:CapitalAllocator;
   readonly net=new Map<string,QtyInt>();readonly venueNet=new Map<string,QtyInt>();
   private readonly known=new Map<string,CanonicalContract>();
   private readonly committed=new Map<string,bigint>();
+  private readonly lastFillAt=new Map<string,number>();
   private readonly fair=new Map<string,{value:PriceInt;atMs:number;pricing?:PricingTelemetry}>();private readonly books=new Map<string,BookSnapshot>();
   paperPolyQuoteCancelLeadMs?:number;
   maintenancePending:()=>boolean=()=>false;
@@ -91,6 +100,19 @@ export class LiveManager{
     if(!freshOrderStatusNotFound(o.contract.venue,ageMs,e))return false;
     this.report('Deferring order-status 404 during async read lag '+JSON.stringify({...errorDetails(e),venue:o.contract.venue,orderId:o.venueOrderId,market:o.contract.marketId,ageMs}));return true;
   }
+  private lastFillAge(key:string){
+    const at=this.lastFillAt.get(key),age=at===undefined?NaN:this.now()-at;
+    return Number.isFinite(age)?age:null;
+  }
+  private freshPositionRead(age:number|null){return age!==null&&age>=0&&age<POSITION_READ_LAG_MS;}
+  private deferPositionRead(venue:Venue,market:string,ledgerNetYes:number,venueNetYes:number,missing=false){
+    const key=marketKey(venue,market),lastFillAgeMs=this.lastFillAge(key);
+    if(this.freshPositionRead(lastFillAgeMs)){
+      this.report('Deferring position discrepancy during async read lag '+JSON.stringify({venue,market,ledgerNetYes,venueNetYes,lastFillAgeMs,missing,quantityUnit:'0.01 contract'}));
+      return;
+    }
+    throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,ledgerNetYes,venueNetYes,lastFillAgeMs);
+  }
   private deferMaintenanceRead(e:unknown){return this.maintenancePending()&&transientReadError(e);}
   onFill(f:FillEvent){
     const seen=this.key(f.venue,f.fillId);if(this.seen.has(seen))return;
@@ -104,6 +126,8 @@ export class LiveManager{
       const amount=notional(o.side==='BID'?o.price:complement(o.price),f.qty);this.capital.fill(o.clientId,amount);
       this.committed.set(market,(this.committed.get(market)??0n)+amount);
       const d=f.side==='BID'?f.qty:-f.qty;this.net.set(o.contract.id,qty((this.net.get(o.contract.id)??0)+d));this.venueNet.set(market,qty((this.venueNet.get(market)??0)+d));this.seen.add(seen);
+      // Use the local acceptance clock, not an exchange timestamp or a duplicate WS replay.
+      this.lastFillAt.set(market,this.now());
       if(f.venue==='polymarket-us'&&f.fee>0n&&f.maker!==true){this.report('PolyUS positive execution fee: liquidity='+String(f.maker)+' fee_micros='+f.fee);this.ledger.record('poly-fee:'+f.fillId,'unexpected_execution_fee',this.now(),{orderId:f.orderId,fee:f.fee,maker:f.maker});}
       if((o.side==='BID'&&f.price>o.price)||(o.side==='ASK'&&f.price<o.price)||f.maker===false)this.halt('unexpected non-maker or adverse execution');
       this.checkSessionLoss();
@@ -301,21 +325,39 @@ export class LiveManager{
       if([...this.reducing.values()].some(x=>this.now()-x.since>7000))throw new Error('reduction still unconfirmed');
       if([...this.ahead.values()].some(a=>this.now()-a.since>3000))throw new Error('missing private fills');
       const before=this.registry.all.reduce((n,o)=>n+o.filled,0),accounts=await this.transport.accounts(),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
-      let positionsVerified=true;
+      let positionsVerified=true,positionDeferred=false;
+      const settlements=new Map<string,{contract:CanonicalContract;yes:boolean}>();
       for(const a of accounts){
-        this.capital.updateBalance(a.venue,a.total,a.free);
+        // Validate immediately, but do not install balances from a position-lagged snapshot.
+        if(a.total<0n||a.free<0n||a.free>a.total)throw new Error('invalid balance');
         for(const obs of a.orders){if(!this.registry.byExchange(a.venue,obs.id)&&!this.placing.has(a.venue)){if(this.halted&&this.known.has(marketKey(a.venue,obs.marketId)))await this.transport.cancel(a.venue,obs.id,obs.marketId);else throw new Error('external or ambiguous resting order '+a.venue+':'+obs.marketId);}else this.onOrder(obs);}
         for(const o of this.registry.active.filter(o=>o.contract.venue===a.venue&&o.venueOrderId&&o.status!=='PENDING'&&!a.orders.some(x=>x.id===o.venueOrderId)))await inspect(o);
         if(before!==after||this.placing.has(a.venue)){positionsVerified=false;continue;}
         if(resolveSettlement)for(const c of this.contracts.filter(c=>c.venue===a.venue&&c.windowEndMs<=this.now()&&this.hasExposure(c))){
-          if(!a.positions.some(p=>p.marketId===c.marketId&&p.netYes!==0)){const outcome=await resolveSettlement(c);if(outcome!==undefined)this.settle(c,outcome);}
+          if(!a.positions.some(p=>p.marketId===c.marketId&&p.netYes!==0)){
+            const key=marketKey(c.venue,c.marketId);
+            // A recent fill missing from REST is not evidence that its collateral has settled.
+            if((this.venueNet.get(key)??0)!==0&&this.freshPositionRead(this.lastFillAge(key)))continue;
+            const outcome=await resolveSettlement(c);
+            // Stage confirmed settlements until the entire position snapshot is verified.
+            if(outcome!==undefined&&!this.registry.active.some(o=>marketKey(o.contract.venue,o.contract.marketId)===key))settlements.set(key,{contract:c,yes:outcome});
+          }
         }
-        for(const p of a.positions){const key=marketKey(a.venue,p.marketId),expected=this.venueNet.get(key)??0;if(p.netYes!==expected)throw new Error('position discrepancy '+key);}
-        for(const [key,net] of this.venueNet)if(key.startsWith(a.venue+':')&&net!==0&&!a.positions.some(p=>marketKey(a.venue,p.marketId)===key))throw new Error('account position missing '+key);
+        for(const p of a.positions){
+          const key=marketKey(a.venue,p.marketId),expected=settlements.has(key)?0:this.venueNet.get(key)??0;
+          if(p.netYes!==expected){this.deferPositionRead(a.venue,p.marketId,expected,p.netYes);positionDeferred=true;positionsVerified=false;}
+        }
+        for(const [key,net] of this.venueNet)if(key.startsWith(a.venue+':')&&net!==0&&!settlements.has(key)&&!a.positions.some(p=>marketKey(a.venue,p.marketId)===key)){
+          this.deferPositionRead(a.venue,key.slice(a.venue.length+1),net,0,true);positionDeferred=true;positionsVerified=false;
+        }
       }
       if(accounts.length!==2||new Set(accounts.map(a=>a.venue)).size!==2)throw new Error('incomplete account reconciliation snapshot');
       if(before!==this.registry.all.reduce((n,o)=>n+o.filled,0))return false;
-      if(this.registry.active.length===0&&this.ledger.positions().every(p=>p.net===0)){
+      if(!positionDeferred){
+        for(const a of accounts)this.capital.updateBalance(a.venue,a.total,a.free);
+        for(const {contract,yes} of settlements.values())this.settle(contract,yes);
+      }
+      if(!positionDeferred&&this.registry.active.length===0&&this.ledger.positions().every(p=>p.net===0)){
         const actual=accounts.reduce((v,a)=>v+a.total-(this.initial.get(a.venue)??a.total),0n),s=this.ledger.summary(),delta=actual-s.spread_pnl-s.inventory_pnl-s.fees_pnl;
         this.ledger.addPnl('equity:'+this.now(),this.now(),'unexplained_pnl',delta-this.lastDiscrepancy);this.lastDiscrepancy=delta;
       }
@@ -325,7 +367,7 @@ export class LiveManager{
       this.checkSessionLoss();
       if(this.halted)return false;
       const clean=!this.submitting&&before===after&&this.registry.active.length===0&&accounts.every(a=>a.orders.length===0);
-      const complete=deferred.size===0&&(!this.maintenancePending()||clean);
+      const complete=!positionDeferred&&deferred.size===0&&(!this.maintenancePending()||clean);
       if(this.risk){
         if(this.cooldownUntil!==undefined){
           const until=this.cooldownUntil,now=this.now();
@@ -344,10 +386,11 @@ export class LiveManager{
       return complete;
     }catch(e){
       const detail=errorDetails(e);
-      if(!this.halted){this.report('Account reconciliation failed '+JSON.stringify(detail));if(!this.deferMaintenanceRead(e))this.halt(detail.message);}
-      else if(detail.message!==this.reason&&!this.haltedReconcileErrors.has(detail.message)){
+      const diagnosticKey=e instanceof PositionDiscrepancyError?e.diagnosticKey:detail.message;
+      if(!this.halted){this.report('Account reconciliation failed '+JSON.stringify(detail));if(!this.deferMaintenanceRead(e)){this.haltedReconcileErrors.add(diagnosticKey);this.halt(detail.message);}}
+      else if(detail.message!==this.reason&&!this.haltedReconcileErrors.has(diagnosticKey)){
         // Preserve new shutdown/cleanup diagnostics without repeating the original halt every tick.
-        this.haltedReconcileErrors.add(detail.message);this.report('Post-halt reconciliation issue '+JSON.stringify(detail));
+        this.haltedReconcileErrors.add(diagnosticKey);this.report('Post-halt reconciliation issue '+JSON.stringify(detail));
       }
       return false;
     }
