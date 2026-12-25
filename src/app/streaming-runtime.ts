@@ -116,7 +116,7 @@ export async function runStreaming(live:boolean){
   if(live&&snapshot.some(a=>a.orders.length||a.positions.some(x=>x.netYes!==0)))throw new Error('live requires flat dedicated accounts, with no open orders');
   const groupWindow=live?new KalshiGroupWindow(profile.timeframeSeconds*1000,Date.now()):undefined,groupLimit=live?kalshiGroupLimit():undefined;
   const transport:LiveTransport=paper??await createLiveTransport(k,p,()=>privateStream?.ready===true,groupLimit!,()=>manager?.contracts??initial,profile.clipMax,groupWindow?.windowEndMs);
-  manager=new LiveManager(transport,ledger,cap,Date.now,message=>logThrottled(message,message,undefined,2000),risk);
+  manager=new LiveManager(transport,ledger,cap,Date.now,message=>{setImmediate(()=>logThrottled(message,message,undefined,2000));},risk);
   manager.configureQuoteControls(profile.strategy!,profile.maxFeedAgeMs,profile.liveMinClipExplicit?profile.clipMin:undefined);
   manager.bootstrap(snapshot);manager.track(contracts);if(paper)paper.manager=manager;
   // Verify the audit sink before any exchange order can be placed.
@@ -146,13 +146,13 @@ export async function runStreaming(live:boolean){
     const books=new KalshiBooks(),valid=()=>!stopping&&gen===marketGen;
     const fail=(reason:string)=>{if(!valid()||marketFailure)return;marketFailure=true;marketFailureReason=reason;void m.cancelAll(reason);if(live&&everReady&&(!inMaintenance()||/frame error|parse|subscription/i.test(reason)))onFatal(reason);marketRetry=setTimeout(marketConnect,2000);};
     const tickers=contracts.filter(c=>c.venue==='kalshi').map(c=>c.marketId),slugs=contracts.filter(c=>c.venue==='polymarket-us').map(c=>c.marketId);
-    if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){planner.book(b);m.setBook(b);paper?.step({kind:'book',atMs,book:b});fastCancel(atMs);}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},fail,()=>{},nativeSocket,false));
-    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book'){planner.book(event.book);m.setBook(event.book);}paper?.step(event);if(event.kind==='book')fastCancel(event.atMs);},fail));
+    if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){m.setBook(b);paper?.step({kind:'book',atMs,book:b});fastCancel(atMs);planner.book(b);}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},fail,()=>{},nativeSocket,false));
+    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book'){m.setBook(event.book);}paper?.step(event);if(event.kind==='book'){fastCancel(event.atMs);planner.book(event.book);}},fail));
   }
   function priceConnect(){
     clearTimeout(feedRetry);feedRetry=undefined;const gen=++feedGen;for(const ws of feedSockets)ws.close();feedSockets=[];feedFailure=false;feedFailureReason=undefined;planner.resetFeeds();for(const source of l2Flow.keys())l2Flow.set(source,new FlowZScore());
     const valid=()=>!stopping&&gen===feedGen,fail=(reason:string)=>{if(!valid()||feedFailure)return;feedFailure=true;feedFailureReason=reason;void m.cancelAll(reason);if(live&&everReady)onFatal(reason);feedRetry=setTimeout(priceConnect,2000);};
-    feedSockets.push(openBrti(brtiAuth,t=>{if(valid()){planner.brti(t);underlying('brti-'+t.hz,t.value);if(t.hz===5)fastRisk(t.receivedMs);}},fail),...openSpotStreams(t=>{if(valid()){planner.spot(t);underlying(t.source,(t.bid+t.ask)/2);fastRisk(t.atMs,l2Flow.get(t.source)?.update(t.atMs,t.signedFlow)??0,t.depleted);}},fail,asset));
+    feedSockets.push(openBrti(brtiAuth,t=>{if(valid()){underlying('brti-'+t.hz,t.value);planner.brti(t);if(t.hz===5)fastRisk(t.receivedMs);}},fail),...openSpotStreams(t=>{if(valid()){underlying(t.source,(t.bid+t.ask)/2);planner.spot(t);fastRisk(t.atMs,l2Flow.get(t.source)?.update(t.atMs,t.signedFlow)??0,t.depleted);}},fail,asset));
     function connectAggressor(source:typeof sources[number]){
       if(!valid())return;
       const ws=openAggressorStreams(t=>{if(valid())planner.trade(t);},(reason,s)=>{
@@ -203,10 +203,10 @@ export async function runStreaming(live:boolean){
       const state=runtimeState(now),ready=plan.ready&&plan.eligible.length>0&&runtimeQuoteBlocks(state).length===0;latestReady=ready;desired=ready?plan.wanted.filter(q=>transport.readyForQuote?.(q)!==false&&!guard.blockedSide(q.side,now)&&m.capital.paperBankroll(q.contract.venue)!==0n):[];if(ready)everReady=true;
       // Separate watchdog cancellation runs even when a REST submission is still outstanding.
       if(!ready){
-        const diagnostic=readiness(now,state),key=m.halted?'halted:'+m.reason:diagnostic.blockedBy.join('|');
-        if(lastPauseKey===undefined||(key!==lastPauseKey&&now-lastPauseLoggedAt>=2000)){log('Quote paused',diagnostic);lastPauseKey=key;lastPauseLoggedAt=now;}
         // Preserve the watchdog cancellation on every unsafe tick without repeating a misleading message.
         void m.cancelAll('quote safety pause',false);
+        const diagnostic=readiness(now,state),key=m.halted?'halted:'+m.reason:diagnostic.blockedBy.join('|');
+        if(lastPauseKey===undefined||(key!==lastPauseKey&&now-lastPauseLoggedAt>=2000)){setImmediate(()=>log('Quote paused',diagnostic));lastPauseKey=key;lastPauseLoggedAt=now;}
       }else{
         if(lastPauseKey!==undefined){log('Quote readiness restored',{eligibleContracts:plan.eligible.length});lastPauseKey=undefined;}
         if(plan.throttled.size){for(const side of ['BID','ASK'] as const)if([...plan.throttled].some(x=>x.endsWith(':'+side)))void m.cancelSide(side,'toxic flow');}

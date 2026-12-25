@@ -91,15 +91,15 @@ export class LiveManager{
     const active=this.registry.active,ids=new Set(active.map(o=>o.clientId));
     this.motion.prune(ids);
     for(const id of this.fastInvalidated)if(!ids.has(id)){this.fastInvalidated.delete(id);this.motion.forget(id);}
-    const cancel:OrderState[]=[];
+    const cancel:OrderState[]=[],audits:{id:string;data:Record<string,unknown>}[]=[];
     for(const o of active){
       if(this.fastInvalidated.has(o.clientId)||o.status==='CANCEL_PENDING')continue;
       const reason=this.motion.reason(o,now);
       if(!reason)continue;
       this.fastInvalidated.add(o.clientId);cancel.push(o);
-      this.ledger.recordAudit('fast-cancel:'+o.clientId,'fast_cancel',now,{venue:o.contract.venue,market:o.contract.marketId,side:o.side,reason,ageMs:o.createdMs===undefined?undefined:now-o.createdMs});
+      audits.push({id:o.clientId,data:{venue:o.contract.venue,market:o.contract.marketId,side:o.side,reason,ageMs:o.createdMs===undefined?undefined:now-o.createdMs}});
     }
-    if(cancel.length)await this.cancelMany(cancel);
+    if(cancel.length){const request=this.cancelMany(cancel);for(const a of audits)this.ledger.recordAudit('fast-cancel:'+a.id,'fast_cancel',now,a.data);await request;}
   }
   setFair(venue:Venue,market:string,v:PriceInt,now:number,pricing?:PricingTelemetry){const k=marketKey(venue,market);this.fair.set(k,{value:v,atMs:now,pricing});this.ledger.mark(venue,market,v,now,'live-mark:'+k+':'+now);this.ledger.markout(venue,market,v,now);}
   bootstrap(accounts:AccountSnapshot[]){
@@ -302,7 +302,7 @@ export class LiveManager{
     }
     const results=await Promise.allSettled(waiting);for(const r of results)if(r.status==='rejected'){const detail=errorDetails(r.reason);this.report('Cancellation task failed '+JSON.stringify(detail));this.halt('cancellation task failed: '+detail.message);}
   }
-  async cancelAll(reason='quote pause',report=true){this.sideEpoch.BID++;this.sideEpoch.ASK++;if(report)this.report(reason);await this.cancelMany(this.registry.active);}
+  async cancelAll(reason='quote pause',report=true){this.sideEpoch.BID++;this.sideEpoch.ASK++;const request=this.cancelMany(this.registry.active);if(report)this.report(reason);await request;}
   async cancelSide(side:Side,reason='toxic flow'){this.sideEpoch[side]++;await this.cancelMany(this.registry.active.filter(o=>o.side===side));this.report(reason);}
   private async decrease(o:OrderState,target:QtyInt){
     if(!this.transport.decrease||this.reducing.has(o.clientId))return;
@@ -325,15 +325,15 @@ export class LiveManager{
       // venue's outstanding orders while preserving the other venue's quotes.
       wanted=wanted.filter(q=>this.transport.readyForQuote?.(q)!==false&&this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
-      const cancel:OrderState[]=[],reductions:Promise<unknown>[]=[];
+      const cancel:OrderState[]=[],reductions:{order:OrderState;target:QtyInt}[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));
         if(!w||w.price!==o.price||this.quoteBlocked||this.fastInvalidated.has(o.clientId)||this.motion?.reason(o,this.now())||!ready()||!ready(w))cancel.push(o);
-        else if(w.qty!==o.remaining){
-          if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status)&&w.qty<o.remaining)reductions.push(this.decrease(o,w.qty));
+        else if(w.qty<o.remaining){
+          if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status))reductions.push({order:o,target:w.qty});
           else if(!this.reducing.has(o.clientId))cancel.push(o);
-        }
+        } // Keep a smaller same-price resting order rather than losing queue priority to a top-up.
       }
-      if(cancel.length||reductions.length)await Promise.all([this.cancelMany(cancel),...reductions]);
+      if(cancel.length||reductions.length){const cancelling=this.cancelMany(cancel);await Promise.all([cancelling,...reductions.map(x=>this.decrease(x.order,x.target))]);}
       // A pending cancellation occupies its slot and may still fill. Never cross it.
       await Promise.all((['kalshi','polymarket-us'] as const).map(async venue=>{
         const eligible=wanted.filter(q=>q.contract.venue===venue);

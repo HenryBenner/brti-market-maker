@@ -27,13 +27,21 @@ export class TokenBucket {
   }
   get ordinaryCapacity(){return this.capacity-this.reserve;}
   get urgentChunkCapacity(){return this.reserve||this.capacity;}
+  private refill(){const now=performance.now();this.tokens=Math.min(this.capacity,this.tokens+(now-this.last)*this.rate/1000);this.last=now;}
+  /** Immediate dispatch when capacity is available; never jump an existing priority queue. */
+  tryTake(cost=1,urgent:RequestPriority=false){
+    if(cost<=0||cost>this.capacity-(urgent?0:this.reserve))throw new Error('request exceeds token budget');
+    const priority=urgent==='emergency'?2:urgent?1:0;
+    this.refill();if(this.queue.some(w=>w.priority>=priority)||this.tokens<cost+(urgent?0:this.reserve))return false;
+    this.tokens-=cost;if(this.queue.length)this.pump();return true;
+  }
   async take(cost=1,urgent:RequestPriority=false):Promise<void> {
     if(cost<=0||cost>this.capacity-(urgent?0:this.reserve)) throw new Error("request exceeds token budget");
     return new Promise(resolve=>{this.queue.push({cost,priority:urgent==="emergency"?2:urgent?1:0,resolve});this.pump();});
   }
   private pump(){
     clearTimeout(this.timer);
-    const now=performance.now();this.tokens=Math.min(this.capacity,this.tokens+(now-this.last)*this.rate/1000);this.last=now;
+    this.refill();
     while(this.queue.length){
       // Stable sort: preserve FIFO within each priority, never let placements jump a cancel.
       this.queue.sort((a,b)=>b.priority-a.priority);
@@ -90,7 +98,7 @@ export function rateLimitDelay(headers:Headers,now=Date.now()):number|undefined{
 }
 export async function rateLimited(bucket:TokenBucket,cost:number,priority:RequestPriority,retry429:boolean,send:()=>Promise<unknown>,baseBackoffMs=100){
   for(let attempt=0;;attempt++){
-    await bucket.take(cost,priority);
+    if(!bucket.tryTake(cost,priority))await bucket.take(cost,priority);
     try{return await send();}catch(e){
       if(!retry429||!(e instanceof HttpError)||e.status!==429||attempt>=2)throw e;
       const delay=Math.max(baseBackoffMs*2**attempt,e.retryAfterMs??0);if(delay>5000)throw e;
