@@ -1,7 +1,7 @@
 import {qty,type QtyInt,type PriceInt} from "../core/fixed-point.js";
 import type {BookSnapshot,Side,Venue} from "../core/types.js";
-import type {PaperFillModel} from '../config/paper.js';
-export interface ReplayOrder {id:string;venue:Venue;marketId:string;side:Side;price:PriceInt;remaining:QtyInt;queueAhead:QtyInt;activeAt:number;cancelAt?:number;expireAt?:number}
+import type {PaperFillModel,PaperRealism} from '../config/paper.js';
+export interface ReplayOrder {id:string;venue:Venue;marketId:string;side:Side;price:PriceInt;remaining:QtyInt;queueAhead:QtyInt;activeAt:number;cancelAt?:number;expireAt?:number;tickSize?:number}
 export type ReplayEvent={kind:"book";atMs:number;book:BookSnapshot}|{kind:"trade";atMs:number;venue:Venue;marketId:string;restingSide:Side;price:PriceInt;qty:QtyInt};
 export interface ReplayFill{id:string;atMs:number;price:PriceInt;qty:QtyInt}
 export interface ReplayTerminal {status:'REJECTED'|'EXPIRED';reason:string;atMs:number}
@@ -9,12 +9,12 @@ export class MicrostructureReplay{
   private markets=new Map<string,BookSnapshot>();private orders=new Map<string,ReplayOrder>();
   private terminals=new Map<string,ReplayTerminal>();
   readonly fills:ReplayFill[]=[];private now=0;
-  constructor(private readonly cancelLatencyMs=75,private readonly placeLatencyMs=50,private readonly fillModel:PaperFillModel='conservative'){
+  constructor(private readonly cancelLatencyMs=75,private readonly placeLatencyMs=50,private readonly fillModel:PaperFillModel='conservative',private readonly realism:PaperRealism={realism:'standard',requireTradeThrough:false,queueFillRatio:1}){
     if(!Number.isSafeInteger(cancelLatencyMs)||cancelLatencyMs<0||!Number.isSafeInteger(placeLatencyMs)||placeLatencyMs<0)throw new Error("invalid simulated latency");
-    if(fillModel!=='conservative'&&fillModel!=='legacy')throw new Error('invalid simulated fill model');
+    if(fillModel!=='conservative'&&fillModel!=='legacy'||realism.realism==='brutal'&&fillModel!=='conservative'||!Number.isFinite(realism.queueFillRatio)||realism.queueFillRatio<0||realism.queueFillRatio>1)throw new Error('invalid simulated fill model');
   }
   place(q:Omit<ReplayOrder,"queueAhead"|"activeAt"|"cancelAt">){
-    if(this.orders.has(q.id)||q.remaining<=0)throw new Error("invalid replay order");this.orders.set(q.id,{...q,queueAhead:qty(-1),activeAt:this.now+this.placeLatencyMs});
+    if(this.orders.has(q.id)||q.remaining<=0||q.tickSize!==undefined&&(!Number.isSafeInteger(q.tickSize)||q.tickSize<=0))throw new Error("invalid replay order");this.orders.set(q.id,{...q,queueAhead:qty(-1),activeAt:this.now+this.placeLatencyMs});
   }
   cancel(id:string){const o=this.orders.get(id);if(o&&o.cancelAt===undefined)o.cancelAt=this.now+this.cancelLatencyMs;}
   get open(){return [...this.orders.values()].map(o=>({...o}));}
@@ -39,11 +39,27 @@ export class MicrostructureReplay{
   step(event:ReplayEvent){
     // Orders due strictly before the book event see the prior snapshot; those
     // activating at the event see the new book. Already resting orders stay passive.
-    if(event.kind==="book"){this.advance(event.atMs,false);this.markets.set(this.key(event.book.venue,event.book.marketId),event.book);this.advance(event.atMs);return;}
+    if(event.kind==="book"){
+      this.advance(event.atMs,false);
+      const key=this.key(event.book.venue,event.book.marketId),prior=this.markets.get(key);
+      this.markets.set(key,event.book);this.advance(event.atMs);
+      if(this.realism.realism==='brutal')for(const side of ['BID','ASK'] as const){
+        const level=(side==='BID'?event.book.asks:event.book.bids)[0],old=(side==='BID'?prior?.asks:prior?.bids)?.[0];
+        if(!level)continue;
+        // Count only newly visible opposing liquidity, not the same snapshot on every update.
+        const amount=old?.price===level.price?Math.max(0,level.qty-old.qty):level.qty;
+        if(amount>0)this.match({kind:'trade',atMs:event.atMs,venue:event.book.venue,marketId:event.book.marketId,restingSide:side,price:level.price,qty:qty(amount)},true);
+      }
+      return;
+    }
     this.advance(event.atMs);
-    const eligible=[...this.orders.values()].filter(o=>o.venue===event.venue&&o.marketId===event.marketId&&o.side===event.restingSide&&(o.side==="BID"?event.price<=o.price:event.price>=o.price)&&o.queueAhead>=0);
+    this.match(event,false);
+  }
+  private match(event:Extract<ReplayEvent,{kind:'trade'}>,bookThrough:boolean){
+    const strict=bookThrough||this.realism.realism==='brutal'&&this.realism.requireTradeThrough;
+    const eligible=[...this.orders.values()].filter(o=>o.venue===event.venue&&o.marketId===event.marketId&&o.side===event.restingSide&&(o.side==="BID"?o.price-event.price:event.price-o.price)>=(strict?o.tickSize??1:0)&&o.queueAhead>=0);
     if(this.fillModel==='conservative')eligible.sort((a,b)=>(a.side==='BID'?b.price-a.price:a.price-b.price)||a.activeAt-b.activeAt);
-    let remainingTradeQty=Number(event.qty),samePricePrintQty:number|undefined;
+    let remainingTradeQty=Math.floor(event.qty*(this.realism.realism==='brutal'?this.realism.queueFillRatio:1)),samePricePrintQty:number|undefined;
     for(const o of eligible){
       const through=o.price!==event.price;const ahead=o.queueAhead;let available:number;
       if(this.fillModel==='legacy'){

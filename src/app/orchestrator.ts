@@ -31,6 +31,7 @@ import {StructuralLadderQuoter,structuralSurface} from "../strategy/structural-l
 import {marketKey,type IQuotingStrategy} from "../strategy/interface.js";
 import {kalshiContract,polyContract,matchContracts,type SettlementAttestation} from "../markets/contract-matcher.js";
 import {appendRotatingJsonLine} from "../utils/rotating-jsonl.js";
+import {QuoteMotion,inventoryRoom,capQuote,tickSize} from "../risk/quote-controls.js";
 
 export type CaptureEvent=ReplayEvent|{kind:"brti";atMs:number;tick:BrtiTick}|{kind:"spot";atMs:number;tick:SpotTick}|{kind:"spotTrade";atMs:number;trade:SpotTrade}|{kind:"disconnect";atMs:number;reason:string};
 const DATA=process.env.DATA_DIR??"data";
@@ -122,10 +123,12 @@ export class PaperEngine{
   private readonly capital:CapitalAllocator;
   private readonly guard:ToxicityGuard;
   private readonly strategy:IQuotingStrategy;private fillCount=0;private quoteCount=0;
+  private readonly motion?:QuoteMotion;
   private fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();private fairAtMs?:number;
   private started=false;
   constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger,private readonly settings:PaperSettings=paperSettings('replay',{})!){
-    this.sim=new MicrostructureReplay(settings.cancelLatencyMs,settings.placeLatencyMs,settings.fillModel);
+    this.sim=new MicrostructureReplay(settings.cancelLatencyMs,settings.placeLatencyMs,settings.fillModel,settings);
+    this.motion=profile.strategy?new QuoteMotion(profile.strategy):undefined;
     this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(profile.capitalCapMicros);
     for(const v of ["kalshi","polymarket-us"] as const)this.capital.updateBalance(v,profile.capitalCapMicros/2n,profile.capitalCapMicros/2n);
     this.strategy=profile.kinds.includes("UP_DOWN")?new CrossVenueMM():new StructuralLadderQuoter();
@@ -134,15 +137,21 @@ export class PaperEngine{
   }
   async step(e:CaptureEvent){
     const now=e.atMs;
+    // Replay timer expirations on the simulated clock even if the capture has
+    // no intervening feed frames; cancellation latency still applies.
+    if(this.motion){
+      const due=this.sim.open.filter(o=>o.cancelAt===undefined).map(o=>({id:o.id,at:(this.registry.get(o.id)?.createdMs??now)+this.motion!.settings.maxQuoteAgeMs})).filter(o=>o.at<now).sort((a,b)=>a.at-b.at);
+      for(const o of due){this.sim.advance(Math.max(this.sim.nowMs,o.at));this.sim.cancel(o.id);const local=this.registry.get(o.id);if(local&&local.status!=='CANCEL_PENDING')this.registry.transition(o.id,'CANCEL_PENDING',this.sim.nowMs);}
+    }
     // A book at the exact activation instant must win over the prior snapshot.
     if(e.kind==='book')this.sim.step(e);else this.sim.advance(now);
     if(e.kind==="disconnect"){this.guard.halt(e.reason);await Promise.resolve();return;}
-    if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);if(e.tick.hz===5)this.guard.touch("brti",now);}
-    if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.guard.touch(e.tick.source,now);}
+    if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);this.motion?.spot('brti-'+e.tick.hz,e.tick.value);if(e.tick.hz===5)this.guard.touch("brti",now);}
+    if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.motion?.spot(e.tick.source,(e.tick.bid+e.tick.ask)/2);this.guard.touch(e.tick.source,now);}
     let latestZ=0;
     if(e.kind==='spotTrade'){this.actualFlow=true;latestZ=this.tradeFlow.get(e.trade.source)!.update(now,e.trade.signedFlow);}
     if(e.kind==="spot"){if(!this.actualFlow)latestZ=this.flow.update(now,e.tick.signedFlow);else latestZ=this.tradeFlow.get(e.tick.source)!.update(now,0);}
-    if(e.kind==="book"){this.books.set(marketKey(e.book.venue,e.book.marketId),e.book);this.guard.touch(e.book.venue,now);}
+    if(e.kind==="book"){this.books.set(marketKey(e.book.venue,e.book.marketId),e.book);this.motion?.book(e.book);this.guard.touch(e.book.venue,now);}
     const required=["brti","coinbase","kraken","kalshi","polymarket-us"];
     if(this.started)this.guard.watchdog(now,required);
     const byClose=new Map<number,CanonicalContract[]>();
@@ -175,7 +184,7 @@ export class PaperEngine{
     for(const q of this.quotes.values())if(!active.has(q.clientId)){
       const o=this.registry.get(q.clientId),terminal=this.sim.terminal(q.clientId);if(o&&o.status!=="FILLED")this.registry.transition(q.clientId,terminal?.status??'CANCELED',now);
       if(terminal){const detail={venue:q.contract.venue,market:q.contract.marketId,orderId:q.clientId,...terminal};this.ledger.record(q.contract.venue+':'+q.clientId+':paper-terminal',terminal.status==='REJECTED'?'paper_order_rejected':'paper_order_expired',terminal.atMs,detail);console.log('Paper order '+terminal.status.toLowerCase(),detail);}
-      this.capital.release(q.clientId);this.quotes.delete(q.clientId);
+      this.capital.release(q.clientId);this.quotes.delete(q.clientId);this.motion?.forget(q.clientId);
     }
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;const p=price(Math.round(f.probability*10000));this.ledger.mark(c.venue,c.marketId,p,now,"mark:"+marketKey(c.venue,c.marketId)+":"+now);this.ledger.markout(c.venue,c.marketId,p,now);}
     if(this.ledger.circuitBreaker(Math.max(0,now-3600_000)).length)this.guard.halt("accounting circuit breaker");
@@ -183,12 +192,14 @@ export class PaperEngine{
     const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+":"+q.side;
     for(const q of this.quotes.values()){
       const w=wanted.find(x=>slot(x)===slot(q));
-      if(!w||w.price!==q.price||w.qty!==this.sim.open.find(o=>o.id===q.clientId)?.remaining){this.sim.cancel(q.clientId);const o=this.registry.get(q.clientId);if(o&&o.status!=="CANCEL_PENDING")this.registry.transition(q.clientId,"CANCEL_PENDING",now);}
+      const o=this.registry.get(q.clientId);
+      if(!w||w.price!==q.price||w.qty!==this.sim.open.find(o=>o.id===q.clientId)?.remaining||o&&this.motion?.reason(o,now)){this.sim.cancel(q.clientId);if(o&&o.status!=="CANCEL_PENDING")this.registry.transition(q.clientId,"CANCEL_PENDING",now);}
     }
-    for(const q of wanted){
+    for(const candidate of wanted){
+      const q=this.motion?capQuote(candidate,inventoryRoom(candidate,this.net,this.venueNet,this.registry.active,this.motion.settings.maxNetPosition)):candidate;if(!q)continue;
       if([...this.quotes.values()].some(x=>slot(x)===slot(q)))continue;
       if(!this.capital.reserve(q))continue;
-      try{this.registry.submit([q],now);this.registry.acknowledge(q.clientId,q.clientId,now);this.quotes.set(q.clientId,q);this.sim.place({id:q.clientId,venue:q.contract.venue,marketId:q.contract.marketId,side:q.side,price:q.price,remaining:q.qty,expireAt:this.settings.hardExpiryCutoff?q.contract.windowEndMs-this.profile.cutoffSeconds*1000:undefined});this.quoteCount++;}
+      try{this.registry.submit([q],now);this.registry.acknowledge(q.clientId,q.clientId,now);this.quotes.set(q.clientId,q);this.motion?.capture(q,this.contracts,now,this.profile.maxFeedAgeMs);this.sim.place({id:q.clientId,venue:q.contract.venue,marketId:q.contract.marketId,side:q.side,price:q.price,remaining:q.qty,tickSize:tickSize(q.contract,q.price),expireAt:this.settings.hardExpiryCutoff?q.contract.windowEndMs-this.profile.cutoffSeconds*1000:undefined});this.quoteCount++;}
       catch{this.capital.release(q.clientId);this.guard.halt("OMS invariant");}
     }
   }
@@ -199,6 +210,7 @@ async function replay(path:string,manifest:string){
   if(profile.kinds.includes("UP_DOWN")&&!matchContracts(contracts).length)throw new Error("no exact cross-venue match");
   const ledger=new Ledger(join(DATA,"paper-"+Date.now()+".db"));
   ledger.recordRunConfig(startupConfig("replay",profile,"halt",Date.now(),settings));
+  ledger.record('strategy-config','strategy_config',Date.now(),{strategy:profile.strategy,paper:settings});
   try{const paper=new PaperEngine(profile,contracts,ledger,settings);let count=0,previous=0;
     const lines=createInterface({input:createReadStream(path),crlfDelay:Infinity});
     for await(const line of lines){if(!line.trim())continue;const e=JSON.parse(line) as CaptureEvent;if(!Number.isSafeInteger(e.atMs)||e.atMs<previous)throw new Error("invalid replay timestamp");previous=e.atMs;await paper.step(e);count++;}

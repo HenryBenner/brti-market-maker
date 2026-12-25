@@ -54,7 +54,7 @@ test('post-only activation uses book at activation instant, never reclassifies a
 });
 
 test('paper transport applies configurable latencies, logs rejection, and honors hard expiry only when enabled',async()=>{
-  const settings=paperSettings('paper',{PAPER_PLACE_LATENCY_MS:'120',PAPER_CANCEL_LATENCY_MS:'250',PAPER_HARD_EXPIRY_CUTOFF:'true'})!;
+  const settings=paperSettings('paper',{PAPER_REALISM:'standard',PAPER_PLACE_LATENCY_MS:'120',PAPER_CANCEL_LATENCY_MS:'250',PAPER_HARD_EXPIRY_CUTOFF:'true'})!;
   const l=new Ledger(':memory:'),p=new PaperTransport(500_000_000n,()=>0n,settings);let now=1000;
   const m=new LiveManager(p,l,500_000_000n,()=>now,()=>{});p.manager=m;m.bootstrap(await p.accounts());
   const q=quote('kalshi',{price:price(5000),contract:contract('kalshi',{windowEndMs:18000})});
@@ -73,7 +73,7 @@ test('paper transport applies configurable latencies, logs rejection, and honors
 
 test('paper bankroll compounds actual payout minus cost and fees, or remains fixed in legacy allocation mode',async()=>{
   for(const track of [true,false]){
-    const cap=4_000_000n,l=new Ledger(':memory:'),p=new PaperTransport(cap,()=>10_000n,paperSettings('paper',{PAPER_TRACK_BANKROLL:String(track)})!);let now=1000;
+    const cap=4_000_000n,l=new Ledger(':memory:'),p=new PaperTransport(cap,()=>10_000n,paperSettings('paper',{PAPER_REALISM:'standard',PAPER_TRACK_BANKROLL:String(track)})!);let now=1000;
     const m=new LiveManager(p,l,cap,()=>now,()=>{});p.manager=m;m.bootstrap(await p.accounts());
     for(const [i,side,yes] of [[0,'BID',false],[1,'ASK',false]] as const){
       const c=contract('kalshi',{id:'c'+i,marketId:'m'+i,eventId:'e'+i,windowEndMs:now+20_000}),q=quote('kalshi',{contract:c,clientId:'o'+i,side,qty:qty(100),price:price(5000)});m.track([c]);
@@ -87,7 +87,7 @@ test('paper bankroll compounds actual payout minus cost and fees, or remains fix
 });
 
 test('depleted paper bankroll pauses only that venue and winning settlement grows above starting allocation',async()=>{
-  const cap=2_000_000n,l=new Ledger(':memory:'),p=new PaperTransport(cap,()=>10_000n);let now=1000;const messages:string[]=[];
+  const cap=2_000_000n,l=new Ledger(':memory:'),p=new PaperTransport(cap,()=>10_000n,paperSettings('paper',{PAPER_REALISM:'standard'})!);let now=1000;const messages:string[]=[];
   const m=new LiveManager(p,l,cap,()=>now,s=>messages.push(s));p.manager=m;m.bootstrap(await p.accounts());
   const k=contract('kalshi',{marketId:'k',id:'k',windowEndMs:30_000}),poly=contract('polymarket-us',{marketId:'p',id:'p',windowEndMs:30_000});
   const quotes=[quote('kalshi',{contract:k,clientId:'k',price:price(9900),qty:qty(100)}),quote('polymarket-us',{contract:poly,clientId:'p',price:price(5000),qty:qty(100)})];
@@ -117,7 +117,7 @@ test('existing run_config rows migrate additively, and new effective simulator v
   old.exec("CREATE TABLE run_config(id INTEGER PRIMARY KEY,started_at_ms INTEGER NOT NULL,mode TEXT NOT NULL,profile TEXT NOT NULL,kalshi_k_vol_int REAL NOT NULL,kalshi_tox_buffer_int REAL NOT NULL,poly_k_vol_int REAL NOT NULL,poly_tox_buffer_int REAL NOT NULL,paper_breaker_mode TEXT NOT NULL); INSERT INTO run_config VALUES(1,100,'paper','15m-canary',100,0,100,0,'halt');");old.close();
   const ledger=new Ledger(path),db=new DatabaseSync(path);t.after(()=>{db.close();ledger.close();rmSync(dir,{recursive:true,force:true});});
   assert.equal(db.prepare('SELECT paper_fill_model FROM run_config').get()!.paper_fill_model,null);
-  db.exec('DELETE FROM run_config');const settings=paperSettings('paper',{PAPER_FILL_MODEL:'legacy',PAPER_PLACE_LATENCY_MS:'90',PAPER_CANCEL_LATENCY_MS:'200',PAPER_TRACK_BANKROLL:'false',PAPER_HARD_EXPIRY_CUTOFF:'true',QUOTE_CANCEL_LEAD_MS:'40',GAMMA_PROTECT_WINGS:'true'})!;
+  db.exec('DELETE FROM run_config');const settings=paperSettings('paper',{PAPER_REALISM:'standard',PAPER_FILL_MODEL:'legacy',PAPER_PLACE_LATENCY_MS:'90',PAPER_CANCEL_LATENCY_MS:'200',PAPER_TRACK_BANKROLL:'false',PAPER_HARD_EXPIRY_CUTOFF:'true',QUOTE_CANCEL_LEAD_MS:'40',GAMMA_PROTECT_WINGS:'true'})!;
   ledger.recordRunConfig(startupConfig('paper',getProfile('15m-canary',settings),'observe',200,settings));
   assert.deepEqual({...db.prepare('SELECT paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,gamma_protect_wings FROM run_config').get()!},{paper_fill_model:'legacy',paper_place_latency_ms:90,paper_cancel_latency_ms:200,paper_track_bankroll:0,paper_hard_expiry_cutoff:1,quote_cancel_lead_ms:40,gamma_protect_wings:1});
 });

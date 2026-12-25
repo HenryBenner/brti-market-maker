@@ -10,11 +10,12 @@ import {kalshiAccount,polyAccount,orderStatus,kalshiRecentOrders,kalshiOpenOrder
 import {log,logThrottled} from '../core/logger.js';
 
 type Entry={orderId:string;marketId:string};
-export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:()=>boolean,groupLimitContracts:number,managed:()=>readonly CanonicalContract[],clipMax?:QtyInt):Promise<LiveTransport>{
+export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:()=>boolean,groupLimitContracts:number,managed:()=>readonly CanonicalContract[],clipMax?:QtyInt,initialWindowEndMs?:number):Promise<LiveTransport>{
   if(!Number.isInteger(groupLimitContracts)||groupLimitContracts<1||groupLimitContracts>100)throw new Error('invalid order group contracts limit');
   const routing=new KalshiExecutor(k.request,''),pe=new PolyExecutor(p.request,polyReady);
   const groups=new Map<number,{id:string;executor:KalshiExecutor}>(),attempted=new Set<number>();
-  let halted=false;
+  let halted=false,groupWindowEnd=initialWindowEndMs,rotating=false;
+  const allGroupIds=new Set<string>();
   const ensureGroups=async(contracts:readonly CanonicalContract[])=>{
     for(const c of contracts.filter(c=>c.venue==='kalshi')){
       const index=c.exchangeIndex;
@@ -23,14 +24,15 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
       try{
         const response=object(await routing.createGroup(qty(groupLimitContracts*100),index)),id=string(response.order_group_id);
         if(response.exchange_index!==undefined&&response.exchange_index!==index)throw new Error('order group shard mismatch');
-        if([...groups.values()].some(g=>g.id===id))throw new Error('duplicate order group ID');
+        if(allGroupIds.has(id))throw new Error('duplicate order group ID');
+        allGroupIds.add(id);
         const executor=new KalshiExecutor(k.request,id,index);groups.set(index,{id,executor});
         if(halted)await executor.emergencyHalt();
       }catch(e){logThrottled('Kalshi live shard blocked: order group creation failed',String(index),{venue:'kalshi',exchangeIndex:index,...errorDetails(e)},15000);}
     }
   };
   const compatible=(q:Quote)=>clipMax===undefined||q.qty<=clipMax&&q.contract.minimumQty<=clipMax;
-  const readyForQuote=(q:Quote)=>!halted&&compatible(q)&&(q.contract.venue!=='kalshi'||q.contract.exchangeIndex!==undefined&&groups.has(q.contract.exchangeIndex));
+  const readyForQuote=(q:Quote)=>!halted&&!rotating&&compatible(q)&&(q.contract.venue!=='kalshi'||q.contract.exchangeIndex!==undefined&&groups.has(q.contract.exchangeIndex)&&(groupWindowEnd===undefined||q.contract.windowEndMs===groupWindowEnd&&Date.now()<groupWindowEnd));
   const check=(q:Quote)=>{if(!readyForQuote(q))throw new Error('live quote blocked by clip cap, halt or missing shard group');};
   const executor=(q:Quote)=>{check(q);return groups.get(q.contract.exchangeIndex!)!.executor;};
   const accounts=()=>Promise.all([kalshiAccount(k),polyAccount(p)]);
@@ -57,7 +59,18 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
   }
   await ensureGroups(managed());
   return {
-    deferCancelConfirmation:true,ensureGroups,readyForQuote,trackedGroup:id=>[...groups.values()].some(g=>g.id===id),openOrders,
+    deferCancelConfirmation:true,ensureGroups:async cs=>{if(!rotating&&(groupWindowEnd===undefined||Date.now()<groupWindowEnd))await ensureGroups(cs);},readyForQuote,trackedGroup:id=>[...groups.values()].some(g=>g.id===id),openOrders,
+    async rotateGroups(contracts,windowEndMs){
+      if(halted||rotating||groupWindowEnd!==undefined&&windowEndMs<=groupWindowEnd)throw new Error('invalid Kalshi group rollover');
+      rotating=true;
+      try{
+        // Call only after OMS reconciliation and no local orders. Verify authoritative orders again before retiring IDs.
+        if((await openOrders()).length)throw new Error('group rollover has open exchange orders');
+        groups.clear();attempted.clear();groupWindowEnd=windowEndMs;
+        await ensureGroups(contracts.filter(c=>c.windowEndMs===windowEndMs));
+        if(halted||contracts.some(c=>c.venue==='kalshi'&&c.windowEndMs===windowEndMs&&(c.exchangeIndex===undefined||!groups.has(c.exchangeIndex))))throw new Error('Kalshi group rollover creation unconfirmed');
+      }finally{rotating=false;}
+    },
     async placeBatch(venue,quotes){
       for(const q of quotes)check(q);
       if(venue==='kalshi'){

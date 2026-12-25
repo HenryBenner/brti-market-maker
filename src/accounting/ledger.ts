@@ -92,9 +92,9 @@ export class Ledger{
     if(f.qty<=0)throw new Error("invalid execution quantity");
     const id=f.venue+":"+f.fillId;
     return this.transaction(()=>{
-      if(!this.record(id,"fill",f.atMs,f))return false;
       const b=context.book?.venue===f.venue&&context.book?.marketId===f.marketId?context.book:undefined;
       const bid=b?.bids[0]?.price,ask=b?.asks[0]?.price,end=context.contract?.windowEndMs;
+      if(!this.record(id,"fill",f.atMs,{...f,fair,book_mid:bid===undefined||ask===undefined?null:(bid+ask)/2}))return false;
       const age=(at:number|undefined)=>at===undefined?null:f.atMs-at;
       const model=context.pricing;
       this.db.prepare("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms,sigma_1s,brti_price,strike,tau_eff,model_df) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")

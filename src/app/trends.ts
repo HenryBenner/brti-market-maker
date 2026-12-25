@@ -3,7 +3,7 @@ import {readdirSync,statSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-type FillRow={venue:string;market:string;side:string;qty:number;price:number;fair:number;mid:number|null;outcome:number|null;fee:number|null};
+export type FillRow={venue:string;market:string;side:string;qty:number;price:number;fair:number;mid:number|null;outcome:number|null;fee:number|null;secondsToExpiry:number|null;quoteAgeMs:number|null};
 type Aggregate={fills:number;qty:number;fair:number;midQty:number;mid:number;cashQty:number;cash:number;brierQty:number;modelBrier:number;midBrier:number};
 const empty=():Aggregate=>({fills:0,qty:0,fair:0,midQty:0,mid:0,cashQty:0,cash:0,brierQty:0,modelBrier:0,midBrier:0});
 const bucket=(gap:number)=>gap<200?'0-2c':gap<500?'2-5c':gap<1000?'5-10c':'10c+';
@@ -29,7 +29,9 @@ export function readTrendFills(path:string):FillRow[]{
     const midpoint=cols.has('book_mid')?cols.has('book_bid')&&cols.has('book_ask')?'COALESCE(f.book_mid,(f.book_bid+f.book_ask)/2.0)':'f.book_mid':cols.has('book_bid')&&cols.has('book_ask')?'(f.book_bid+f.book_ask)/2.0':'NULL';
     const fee=tables.has('pnl')?"(SELECT CAST(p.amount AS REAL) FROM pnl p WHERE p.id=f.id||':fee' AND p.bucket='fees_pnl')":'NULL';
     const outcome=tables.has('settled_marks')?'(SELECT s.fair FROM settled_marks s WHERE s.venue=f.venue AND s.market=f.market)':'NULL';
-    const rows=db.prepare("SELECT f.venue,f.market,f.side,f.qty,f.price,f.fair,"+midpoint+" AS mid,"+outcome+" AS outcome,"+fee+" AS fee FROM fills f").all() as unknown as FillRow[];
+    const expiry=cols.has('seconds_to_expiry')?'f.seconds_to_expiry':cols.has('window_end_ms')?'(f.window_end_ms-f.at_ms)/1000.0':'NULL';
+    const age=cols.has('quote_age_ms')?'f.quote_age_ms':'NULL';
+    const rows=db.prepare("SELECT f.venue,f.market,f.side,f.qty,f.price,f.fair,"+midpoint+" AS mid,"+outcome+" AS outcome,"+fee+" AS fee,"+expiry+" AS secondsToExpiry,"+age+" AS quoteAgeMs FROM fills f").all() as unknown as FillRow[];
     // Older runs may only have the settlement event. Use it only if it records a binary result.
     if(tables.has('events')){
       const settlements=new Map<string,number>();

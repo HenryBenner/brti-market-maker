@@ -10,6 +10,7 @@ import {executionCap} from '../src/app/streaming-runtime.js';
 import {selectMarkets,subscriptionKey,type DiscoveryRule} from '../src/markets/discovery.js';
 import {getProfile} from '../src/config/profiles.js';
 import {parseAggressors} from '../src/pricing/aggressor-flow.js';
+import {paperSettings} from '../src/config/paper.js';
 import {PaperTransport} from '../src/sim/streaming-paper.js';
 import {KalshiAuth} from '../src/venues/kalshi/auth.js';
 import {contract,quote} from './helpers.js';
@@ -52,7 +53,7 @@ test('halt during in-flight submission cancels newly acknowledged order',async()
  const h=harness();let release!:(id:string)=>void;h.transport.place=()=>new Promise<string>(r=>{release=r;});const job=h.m.quote([h.q],()=>true);h.m.halt('feed deadman');release('oid');await job;await h.m.waitEmergency();assert(h.counts().cancels>=1);assert(h.m.halted);h.l.close();
 });
 test('paper transport shares OMS and makes only observed trade fills',async()=>{
- const l=new Ledger(':memory:'),t=new PaperTransport(500_000_000n),m=new LiveManager(t,l,500_000_000n,()=>1000,()=>{});t.manager=m;m.bootstrap(await t.accounts());const q=quote();m.track([q.contract]);
+ const l=new Ledger(':memory:'),t=new PaperTransport(500_000_000n,()=>0n,paperSettings('paper',{PAPER_REALISM:'standard'})!),m=new LiveManager(t,l,500_000_000n,()=>1000,()=>{});t.manager=m;m.bootstrap(await t.accounts());const q=quote();m.track([q.contract]);
  t.step({kind:'book',atMs:1,book:{venue:'kalshi',marketId:q.contract.marketId,atMs:1,bids:[{price:q.price,qty:qty(100)}],asks:[{price:price(5300),qty:qty(100)}]}});await m.quote([q],()=>true);
  t.step({kind:'clock',atMs:60});assert.equal(m.registry.get(q.clientId)?.status,'RESTING');t.step({kind:'trade',atMs:70,venue:'kalshi',marketId:q.contract.marketId,price:q.price,restingSide:'BID',qty:qty(200)});assert.equal(m.registry.get(q.clientId)?.filled,100);assert.equal(m.halted,false);l.close();
 });

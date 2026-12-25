@@ -91,7 +91,7 @@ test('clip scales, volatility buffer configurable, subpenny PolyUS prices respec
  // V1 accepts numeric quantity. Fractional order sizes must satisfy the market minimum.
  assert.equal(polyPayload({...q,contract:{...c,minimumQty:qty(1)}},0).quantity,5.01);
  assert.equal(polyPayload({...q,qty:qty(500)},0).price.value,'0.0010');
- const ctx={now:1000,profile:getProfile('15m-canary'),contracts:[c],books:new Map([['polymarket-us:'+c.marketId,{venue:c.venue,marketId:c.marketId,atMs:1000,bids:[{price:price(4000),qty:qty(100)}],asks:[{price:price(6000),qty:qty(100)}]}]]),fair:new Map([[c.id,{probability:.5,varianceSeconds:800}]]),netYes:new Map(),venueYes:new Map(),freeRatio:new Map<Venue,number>([['polymarket-us',1]]),halted:false};
+ const ctx={now:1000,profile:{...getProfile('15m-canary'),strategy:undefined},contracts:[c],books:new Map([['polymarket-us:'+c.marketId,{venue:c.venue,marketId:c.marketId,atMs:1000,bids:[{price:price(4000),qty:qty(100)}],asks:[{price:price(6000),qty:qty(100)}]}]]),fair:new Map([[c.id,{probability:.5,varianceSeconds:800}]]),netYes:new Map(),venueYes:new Map(),freeRatio:new Map<Venue,number>([['polymarket-us',1]]),halted:false};
  assert(quoteContract(c,ctx).every(q=>q.qty>ctx.profile.clipMin&&q.qty<=ctx.profile.clipMax));
  assert(quoteCenters(.5,qty(0),qty(500),.5,30,100,1,qty(0),500,50).bid<quoteCenters(.5,qty(0),qty(500),.5,30,100,1,qty(0),100,0).bid);
 });
