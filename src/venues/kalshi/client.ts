@@ -1,8 +1,8 @@
 import { KalshiAuth } from "./auth.js";
-import { requestJson,configuredBucket,rateLimited,type RequestPriority } from "../common.js";
+import { requestJson,configuredBucket,rateLimited,HttpError,type RequestPriority } from "../common.js";
 import type {LatencyObserver} from '../../core/action-latency.js';
-export const KALSHI_DEMO={rest:"https://demo-api.kalshi.co",ws:"wss://demo-api.kalshi.co/trade-api/ws/v2"};
-export const KALSHI_PROD={rest:"https://external-api.kalshi.com",ws:"wss://external-api-ws.kalshi.com/trade-api/ws/v2"};
+export const KALSHI_DEMO={readRest:"https://external-api-read.demo.kalshi.co",writeRest:"https://external-api.demo.kalshi.co",ws:"wss://demo-api.kalshi.co/trade-api/ws/v2"};
+export const KALSHI_PROD={readRest:"https://external-api-read.kalshi.com",writeRest:"https://external-api.kalshi.com",ws:"wss://external-api-ws.kalshi.com/trade-api/ws/v2"};
 export class KalshiClient {
   private readonly reads;private readonly writes;private blocked=false;
   private latency?:LatencyObserver;
@@ -14,13 +14,24 @@ export class KalshiClient {
   get createBatchSize(){return Math.min(4,Math.floor(this.writes.ordinaryCapacity/10));}
   blockPlacements(){this.blocked=true;}
   observeLatency(observer:LatencyObserver){this.latency=observer;}
-  warmup(){return this.request('GET','/trade-api/v2/exchange/status');}
+  async warmup(){
+    const path='/trade-api/v2/exchange/status';
+    // GET only on the read host. A non-mutating HEAD warms the write origin
+    // without a production order, even if that endpoint does not support HEAD.
+    const results=await Promise.allSettled([this.request('GET',path),
+      rateLimited(this.writes,10,false,false,async()=>{
+        try{await requestJson(this.fetcher,this.env.writeRest+path,'HEAD',this.auth.headers('HEAD',path));}
+        catch(e){if(!(e instanceof HttpError)||![404,405].includes(e.status))throw e;}
+      })]);
+    for(const r of results)if(r.status==='rejected')throw r.reason;
+  }
   request=async(method:string,path:string,body?:unknown,urgent:RequestPriority=false,cost=10):Promise<unknown>=>{
     if(!path.startsWith("/trade-api/v2/")) throw new Error("Kalshi path must include V2 prefix");
+    if(!["GET","POST","PUT","DELETE"].includes(method))throw new Error("unsupported Kalshi REST method");
     if(method!=="GET"&&!this.allowWrites) throw new Error("Kalshi writes are disabled");
     return rateLimited(method==="GET"?this.reads:this.writes,cost,urgent,this.allowWrites&&(method==="GET"||!!urgent),()=>{
       if(this.blocked&&method!=="GET"&&!urgent)throw new Error("Kalshi placements blocked by emergency halt");
-      return requestJson(this.fetcher,this.env.rest+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'kalshi',observe:this.latency}:undefined);
+      return requestJson(this.fetcher,(method==="GET"?this.env.readRest:this.env.writeRest)+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'kalshi',observe:this.latency}:undefined);
     });
   };
   markets(series:string){return this.request("GET","/trade-api/v2/markets?status=open&series_ticker="+encodeURIComponent(series));}
