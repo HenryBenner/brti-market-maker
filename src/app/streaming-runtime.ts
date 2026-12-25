@@ -95,12 +95,13 @@ export async function runStreaming(live:boolean){
   while(maintenance.paused){await sleepMs(5000);await maintenance.poll();}
   const initial=await discoverMarkets(k,p,rules,profile),sources=aggressorSources(),planner=new QuotePlanner(profile,sources),asset=profile.assets?.[0]??'BTC';
   if(!initial.length)log('No reviewed eligible contracts yet; discovery will retry');
-  const path=join(process.env.DATA_DIR??'data',(live?'live-':'stream-paper-')+Date.now()+'.db');mkdirSync(process.env.DATA_DIR??'data',{recursive:true});const ledger=new Ledger(path);
+  let manager:LiveManager|undefined;
+  const path=join(process.env.DATA_DIR??'data',(live?'live-':'stream-paper-')+Date.now()+'.db');mkdirSync(process.env.DATA_DIR??'data',{recursive:true});const ledger=new Ledger(path,{onError:e=>{manager?.halt('ledger persistence failed: '+errorDetails(e).message);logThrottled('Ledger persistence failed','writer',errorDetails(e),5000);}});
   ledger.recordRunConfig(startupConfig(mode,profile,breakerMode,Date.now(),settings));
   ledger.record('strategy-config','strategy_config',Date.now(),{strategy:profile.strategy,paper:settings});
   if(risk)ledger.record('live-risk-config','live_risk_config',Date.now(),risk);
   const paperBreaker=live?undefined:new PaperBreaker(ledger,breakerMode);
-  let contracts=initial,manager:LiveManager|undefined,privateStream:PolyPrivateStream|undefined,kalshiPrivateReady=false;
+  let contracts=initial,privateStream:PolyPrivateStream|undefined,kalshiPrivateReady=false;
   let stopping=false,privateClosed=false,marketGen=0,feedGen=0,marketSockets:WebSocket[]=[],feedSockets:WebSocket[]=[],privateSockets:WebSocket[]=[];
   let marketRetry:ReturnType<typeof setTimeout>|undefined,feedRetry:ReturnType<typeof setTimeout>|undefined;
   let discoveryAt=Date.now(),accountAt=Date.now(),feedFailure=false,marketFailure=false,inTick=false,inDiscovery=false,inReconcile=false,everReady=false,latestReady=false,desired:Quote[]=[];
@@ -118,6 +119,8 @@ export async function runStreaming(live:boolean){
   manager=new LiveManager(transport,ledger,cap,Date.now,message=>logThrottled(message,message,undefined,2000),risk);
   manager.configureQuoteControls(profile.strategy!,profile.maxFeedAgeMs,profile.liveMinClipExplicit?profile.clipMin:undefined);
   manager.bootstrap(snapshot);manager.track(contracts);if(paper)paper.manager=manager;
+  // Verify the audit sink before any exchange order can be placed.
+  try{await ledger.flush();}catch(e){await ledger.closeBuffered().catch(err=>log('Ledger startup cleanup failed',errorDetails(err)));throw e;}
   const m=manager;
   m.paperPolyQuoteCancelLeadMs=settings?.polyQuoteCancelLeadMs;
   const inMaintenance=()=>maintenance.paused||polyMaintenance(Date.now());
@@ -237,6 +240,6 @@ export async function runStreaming(live:boolean){
       try{const snapshot=await authoritativeShutdownOrders(transport);authoritative=snapshot.openOrders;log('Authoritative shutdown open orders',snapshot);}catch(e){log('Authoritative shutdown open-order snapshot failed',{reason:String(e)});}
       if(authoritative!==0||m.registry.active.length){process.exitCode=1;log('Unconfirmed order state: check exchange manually');}
     }else{paper!.step({kind:'clock',atMs:Date.now()});await m.cancelAll('operator shutdown');paper!.step({kind:'clock',atMs:Date.now()+settings!.cancelLatencyMs});}
-    privateClosed=true;for(const ws of [...marketSockets,...feedSockets,...privateSockets])ws.close();privateStream?.close();log('Runtime stopped',{openOrders:live?authoritative:m.registry.active.length,...(live?{localOpenOrders:m.registry.active.length}:{}),mode:live?'live':'paper'});ledger.close();resolve();
-  })().catch(()=>{process.exitCode=1;resolve();});};process.once('SIGINT',stop);process.once('SIGTERM',stop);});
+    privateClosed=true;for(const ws of [...marketSockets,...feedSockets,...privateSockets])ws.close();privateStream?.close();log('Runtime stopped',{openOrders:live?authoritative:m.registry.active.length,...(live?{localOpenOrders:m.registry.active.length}:{}),mode:live?'live':'paper'});await ledger.closeBuffered();resolve();
+  })().catch(async e=>{process.exitCode=1;log('Runtime shutdown failed',errorDetails(e));privateClosed=true;for(const ws of [...marketSockets,...feedSockets,...privateSockets])ws.close();privateStream?.close();try{await ledger.closeBuffered();}catch(err){log('Ledger shutdown flush failed',errorDetails(err));}resolve();});};process.once('SIGINT',stop);process.once('SIGTERM',stop);});
 }

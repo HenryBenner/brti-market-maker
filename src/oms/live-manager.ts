@@ -97,7 +97,7 @@ export class LiveManager{
       const reason=this.motion.reason(o,now);
       if(!reason)continue;
       this.fastInvalidated.add(o.clientId);cancel.push(o);
-      this.ledger.record('fast-cancel:'+o.clientId,'fast_cancel',now,{venue:o.contract.venue,market:o.contract.marketId,side:o.side,reason,ageMs:o.createdMs===undefined?undefined:now-o.createdMs});
+      this.ledger.recordAudit('fast-cancel:'+o.clientId,'fast_cancel',now,{venue:o.contract.venue,market:o.contract.marketId,side:o.side,reason,ageMs:o.createdMs===undefined?undefined:now-o.createdMs});
     }
     if(cancel.length)await this.cancelMany(cancel);
   }
@@ -310,7 +310,7 @@ export class LiveManager{
     try{await this.transport.decrease(o,target);}catch(e){this.report('Order reduction failed '+JSON.stringify({venue:o.contract.venue,market:o.contract.marketId,orderId:o.venueOrderId,target,...errorDetails(e)}));this.halt('ambiguous order reduction: no automatic retry');}
   }
   halt(reason:string){
-    if(this.failure)return;this.failure=reason;this.ledger.record('halt:'+this.now(),'halt',this.now(),{reason});this.report('HALTED: '+reason);
+    if(this.failure)return;this.failure=reason;this.ledger.recordAudit('halt:'+this.now(),'halt',this.now(),{reason});this.report('HALTED: '+reason);
     const cancel={name:'local registry cancels',run:()=>this.cancelAll('emergency cancellation')},emergency={name:'venue emergency cleanup',run:()=>this.transport.emergency()};
     const tasks=this.transport.readyForQuote?[emergency,cancel]:[cancel,emergency];
     const promises=tasks.map(t=>{try{return t.run();}catch(e){return Promise.reject(e);}});

@@ -1,8 +1,9 @@
-import {DatabaseSync} from "node:sqlite";
+import {DatabaseSync,type SQLInputValue} from "node:sqlite";
 import {mkdirSync} from "node:fs";
 import {dirname} from "node:path";
 import {notional,price,qty,type PriceInt,type MoneyInt} from "../core/fixed-point.js";
 import type {BookSnapshot,CanonicalContract,FillEvent,OrderState,Venue} from "../core/types.js";
+import {BufferedWriter} from './buffered-writer.js';
 type Bucket="spread_pnl"|"markout_5s"|"markout_30s"|"inventory_pnl"|"fees_pnl"|"unexplained_pnl";
 const buckets:Bucket[]=["spread_pnl","markout_5s","markout_30s","inventory_pnl","fees_pnl","unexplained_pnl"];
 const safeJson=(x:unknown)=>JSON.stringify(x,(_,v)=>typeof v==="bigint"?v.toString():v);
@@ -32,10 +33,12 @@ export interface BreakerEvent{
 const emptyPnl=():PnlSummary=>Object.fromEntries(buckets.map(k=>[k,0n])) as PnlSummary;
 export class Ledger{
   private readonly db:DatabaseSync;
+  private readonly writer?:BufferedWriter;
+  private closed=false;
   private markedNet=0n;
-  constructor(path:string){
+  constructor(path:string,buffered?:{onError:(e:Error)=>void;intervalMs?:number}){
     if(path!==":memory:")mkdirSync(dirname(path),{recursive:true});
-    this.db=new DatabaseSync(path);this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+    this.db=new DatabaseSync(path);this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,kind TEXT NOT NULL,at_ms INTEGER NOT NULL,payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS fills(id TEXT PRIMARY KEY,at_ms INTEGER NOT NULL,venue TEXT NOT NULL,market TEXT NOT NULL,side TEXT NOT NULL,qty INTEGER NOT NULL,price INTEGER NOT NULL,fair INTEGER NOT NULL,volume TEXT NOT NULL);
@@ -74,20 +77,31 @@ export class Ledger{
       this.db.exec("CREATE INDEX IF NOT EXISTS pnl_time ON pnl(at_ms); CREATE INDEX IF NOT EXISTS pnl_market_time ON pnl(venue,market,at_ms); CREATE INDEX IF NOT EXISTS pnl_bucket_time ON pnl(bucket,at_ms); CREATE INDEX IF NOT EXISTS fills_time ON fills(at_ms); CREATE INDEX IF NOT EXISTS fills_venue_time ON fills(venue,at_ms); CREATE INDEX IF NOT EXISTS breaker_events_time ON breaker_events(at_ms);");
     });
     const s=this.summary();this.markedNet=s.spread_pnl+s.inventory_pnl+s.fees_pnl;
+    if(buffered){
+      // Streaming runs always use a fresh session DB. Never silently discard historical risk state.
+      if(path===':memory:'||['events','fills','pnl','inventory','settled_marks','run_config','breaker_events'].some(t=>!!this.db.prepare('SELECT 1 FROM '+t+' LIMIT 1').get())){this.db.close();throw new Error('buffered ledger requires a fresh session database');}
+      const schema=this.db.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END").all().map(x=>String(x.sql));
+      this.db.close();this.db=new DatabaseSync(':memory:');for(const sql of schema)this.db.exec(sql);
+      this.writer=new BufferedWriter(path,buffered.onError,buffered.intervalMs);
+    }
   }
-  close(){this.db.close();}
-  record(id:string,kind:string,atMs:number,payload:unknown){return this.db.prepare("INSERT OR IGNORE INTO events VALUES(?,?,?,?)").run(id,kind,atMs,safeJson(payload)).changes!==0;}
-  order(state:OrderState){this.record(state.contract.venue+":"+state.clientId+":"+state.updatedMs+":"+state.status+":"+state.remaining+":"+state.venueOrderId,"order",state.updatedMs,state);}
-  addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt,attribution:PnlAttribution={}){const inserted=this.db.prepare("INSERT OR IGNORE INTO pnl(id,at_ms,bucket,amount,venue,market,fill_id) VALUES(?,?,?,?,?,?,?)").run(id,atMs,bucket,String(amount),attribution.venue??null,attribution.market??null,attribution.fillId??null).changes!==0;if(inserted&&(bucket==="spread_pnl"||bucket==="inventory_pnl"||bucket==="fees_pnl"))this.markedNet+=amount;return inserted;}
+  close(){if(this.writer)throw new Error('buffered ledger requires awaited closeBuffered()');this.db.close();}
+  async flush(){await this.writer?.flush();}
+  async closeBuffered(){if(this.closed)return;this.closed=true;if(!this.writer){this.close();return;}try{await this.writer.close();}finally{this.db.close();}}
+  private write(sql:string,...args:SQLInputValue[]){const result=this.db.prepare(sql).run(...args);if(result.changes!==0)this.writer?.write(sql,args);return result;}
+  record(id:string,kind:string,atMs:number,payload:unknown){return this.write("INSERT OR IGNORE INTO events VALUES(?,?,?,?)",id,kind,atMs,safeJson(payload)).changes!==0;}
+  /** Audit-only events have no bearing on balances, identity, or fill deduplication. */
+  recordAudit(id:string,kind:string,atMs:number,payload:unknown){if(this.writer)this.writer.event(id,kind,atMs,payload);else this.record(id,kind,atMs,payload);}
+  order(state:OrderState){this.recordAudit(state.contract.venue+":"+state.clientId+":"+state.updatedMs+":"+state.status+":"+state.remaining+":"+state.venueOrderId,"order",state.updatedMs,state);}
+  addPnl(id:string,atMs:number,bucket:Bucket,amount:MoneyInt,attribution:PnlAttribution={}){const inserted=this.write("INSERT OR IGNORE INTO pnl(id,at_ms,bucket,amount,venue,market,fill_id) VALUES(?,?,?,?,?,?,?)",id,atMs,bucket,String(amount),attribution.venue??null,attribution.market??null,attribution.fillId??null).changes!==0;if(inserted&&(bucket==="spread_pnl"||bucket==="inventory_pnl"||bucket==="fees_pnl"))this.markedNet+=amount;return inserted;}
   /** Realized plus marked PnL, excluding diagnostic markouts (which would double-count moves). */
   netPnl(){return this.markedNet;}
-  recordRunConfig(c:RunConfig){const bool=(v:boolean|undefined)=>v===undefined?null:Number(v);return this.db.prepare("INSERT OR IGNORE INTO run_config(id,started_at_ms,mode,profile,kalshi_k_vol_int,kalshi_tox_buffer_int,poly_k_vol_int,poly_tox_buffer_int,paper_breaker_mode,paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,poly_quote_cancel_lead_ms,gamma_protect_wings) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode,c.paperFillModel??null,c.paperPlaceLatencyMs??null,c.paperCancelLatencyMs??null,bool(c.paperTrackBankroll),bool(c.paperHardExpiryCutoff),c.quoteCancelLeadMs??null,c.polyQuoteCancelLeadMs??null,bool(c.gammaProtectWings)).changes!==0;}
+  recordRunConfig(c:RunConfig){const bool=(v:boolean|undefined)=>v===undefined?null:Number(v);return this.write("INSERT OR IGNORE INTO run_config(id,started_at_ms,mode,profile,kalshi_k_vol_int,kalshi_tox_buffer_int,poly_k_vol_int,poly_tox_buffer_int,paper_breaker_mode,paper_fill_model,paper_place_latency_ms,paper_cancel_latency_ms,paper_track_bankroll,paper_hard_expiry_cutoff,quote_cancel_lead_ms,poly_quote_cancel_lead_ms,gamma_protect_wings) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",c.startedAtMs,c.mode,c.profile,c.kalshiKVolInt,c.kalshiToxBufferInt,c.polyKVolInt,c.polyToxBufferInt,c.paperBreakerMode,c.paperFillModel??null,c.paperPlaceLatencyMs??null,c.paperCancelLatencyMs??null,bool(c.paperTrackBankroll),bool(c.paperHardExpiryCutoff),c.quoteCancelLeadMs??null,c.polyQuoteCancelLeadMs??null,bool(c.gammaProtectWings)).changes!==0;}
   recordBreakerEvent(e:BreakerEvent){
     const s=e.snapshot,p=s.pnl;
-    return this.db.prepare("INSERT INTO breaker_events(at_ms,scope,venue,market_id,window_start_ms,window_end_ms,seconds_to_expiry,fill_count,mature_fill_count,spread_pnl,markout_5s,markout_30s,inventory_pnl,unexplained_pnl,edge_pnl,transition,would_halt,breaker_mode,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(e.atMs,e.scope,e.venue??null,e.marketId??null,e.windowStartMs??null,e.windowEndMs??null,e.secondsToExpiry??null,s.fillCount,s.matureFillCount,String(p.spread_pnl),String(p.markout_5s),String(p.markout_30s),String(p.inventory_pnl),String(p.unexplained_pnl),String(p.spread_pnl+p.markout_30s),e.transition,Number(e.wouldHalt),e.breakerMode,e.reason);
+    return this.write("INSERT INTO breaker_events(at_ms,scope,venue,market_id,window_start_ms,window_end_ms,seconds_to_expiry,fill_count,mature_fill_count,spread_pnl,markout_5s,markout_30s,inventory_pnl,unexplained_pnl,edge_pnl,transition,would_halt,breaker_mode,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",e.atMs,e.scope,e.venue??null,e.marketId??null,e.windowStartMs??null,e.windowEndMs??null,e.secondsToExpiry??null,s.fillCount,s.matureFillCount,String(p.spread_pnl),String(p.markout_5s),String(p.markout_30s),String(p.inventory_pnl),String(p.unexplained_pnl),String(p.spread_pnl+p.markout_30s),e.transition,Number(e.wouldHalt),e.breakerMode,e.reason);
   }
-  transaction<T>(fn:()=>T):T{const before=this.markedNet;this.db.exec("BEGIN IMMEDIATE");try{const r=fn();this.db.exec("COMMIT");return r;}catch(e){this.markedNet=before;this.db.exec("ROLLBACK");throw e;}}
+  transaction<T>(fn:()=>T):T{const before=this.markedNet,pending=this.writer?.length;this.db.exec("BEGIN IMMEDIATE");try{const r=fn();this.db.exec("COMMIT");return r;}catch(e){this.markedNet=before;if(pending!==undefined)this.writer!.truncate(pending);this.db.exec("ROLLBACK");throw e;}}
   recordFill(f:FillEvent,fair:PriceInt,context:FillContext={}):boolean{
     if(f.qty<=0)throw new Error("invalid execution quantity");
     const id=f.venue+":"+f.fillId;
@@ -97,15 +111,14 @@ export class Ledger{
       if(!this.record(id,"fill",f.atMs,{...f,fair,book_mid:bid===undefined||ask===undefined?null:(bid+ask)/2}))return false;
       const age=(at:number|undefined)=>at===undefined?null:f.atMs-at;
       const model=context.pricing;
-      this.db.prepare("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms,sigma_1s,brti_price,strike,tau_eff,model_df) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id,f.atMs,f.venue,f.marketId,f.side,f.qty,f.price,fair,String(notional(f.price,f.qty)),f.orderId,context.contract?.windowStartMs??null,end??null,end===undefined?null:(end-f.atMs)/1000,context.fairAtMs??null,age(context.fairAtMs),b?.atMs??null,age(b?.atMs),bid??null,ask??null,bid===undefined||ask===undefined?null:(bid+ask)/2,context.quoteCreatedAtMs??null,age(context.quoteCreatedAtMs),model?.sigma1s??null,model?.brtiPrice??null,model?.strike??null,model?.tauEff??null,model?.modelDf??null);
+      this.write("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms,sigma_1s,brti_price,strike,tau_eff,model_df) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,f.atMs,f.venue,f.marketId,f.side,f.qty,f.price,fair,String(notional(f.price,f.qty)),f.orderId,context.contract?.windowStartMs??null,end??null,end===undefined?null:(end-f.atMs)/1000,context.fairAtMs??null,age(context.fairAtMs),b?.atMs??null,age(b?.atMs),bid??null,ask??null,bid===undefined||ask===undefined?null:(bid+ask)/2,context.quoteCreatedAtMs??null,age(context.quoteCreatedAtMs),model?.sigma1s??null,model?.brtiPrice??null,model?.strike??null,model?.tauEff??null,model?.modelDf??null);
       const direction=f.side==="BID"?1n:-1n;
       const attribution={venue:f.venue,market:f.marketId,fillId:id};
       this.addPnl(id+":spread",f.atMs,"spread_pnl",direction*BigInt(fair-f.price)*BigInt(f.qty),attribution);
       this.addPnl(id+":fee",f.atMs,"fees_pnl",-f.fee,attribution);
       this.mark(f.venue,f.marketId,fair,f.atMs,id+":pre-fill",id);
       const position=this.position(f.venue,f.marketId);
-      this.db.prepare("INSERT INTO inventory VALUES(?,?,?,?) ON CONFLICT(venue,market) DO UPDATE SET net=excluded.net,mark=excluded.mark").run(f.venue,f.marketId,(position?.net??0)+Number(direction)*f.qty,fair);
+      this.write("INSERT INTO inventory VALUES(?,?,?,?) ON CONFLICT(venue,market) DO UPDATE SET net=excluded.net,mark=excluded.mark",f.venue,f.marketId,(position?.net??0)+Number(direction)*f.qty,fair);
       return true;
     });
   }
@@ -113,7 +126,7 @@ export class Ledger{
   positions(){return this.db.prepare("SELECT venue,market,net,mark FROM inventory").all() as unknown as {venue:Venue;market:string;net:number;mark:number}[];}
   mark(venue:Venue,market:string,fair:PriceInt,now:number,id:string,fillId?:string){
     const p=this.position(venue,market);if(!p)return;
-    if(this.addPnl(id,now,"inventory_pnl",BigInt(p.net)*BigInt(fair-p.mark),{venue,market,fillId}))this.db.prepare("UPDATE inventory SET mark=? WHERE venue=? AND market=?").run(fair,venue,market);
+    if(this.addPnl(id,now,"inventory_pnl",BigInt(p.net)*BigInt(fair-p.mark),{venue,market,fillId}))this.write("UPDATE inventory SET mark=? WHERE venue=? AND market=?",fair,venue,market);
   }
   markout(venue:Venue,market:string,fair:PriceInt,now:number){
     const fills=this.db.prepare("SELECT * FROM fills f WHERE venue=? AND market=? AND at_ms<=? AND (NOT EXISTS (SELECT 1 FROM pnl WHERE id=f.id||':markout_5s') OR NOT EXISTS (SELECT 1 FROM pnl WHERE id=f.id||':markout_30s'))").all(venue,market,now-5000) as unknown as {id:string;at_ms:number;side:string;fair:number;qty:number}[];
@@ -127,7 +140,7 @@ export class Ledger{
     const rows=this.db.prepare("SELECT f.side,f.price,f.qty,p.amount AS fee_pnl FROM fills f LEFT JOIN pnl p ON p.id=f.id||':fee' WHERE f.venue=? AND f.market=?").all(venue,market) as unknown as {side:string;price:number;qty:number;fee_pnl:string|null}[];
     return rows.reduce((sum,f)=>sum+BigInt((f.side==='BID')===yes?10000:0)*BigInt(f.qty)-BigInt(f.side==='BID'?f.price:10000-f.price)*BigInt(f.qty)+BigInt(f.fee_pnl??'0'),0n);
   }
-  settle(venue:Venue,market:string,yes:boolean,now:number){this.transaction(()=>{const id=venue+":"+market+":settlement";if(!this.record(id,"settlement",now,{yes}))return;this.mark(venue,market,price(yes?10000:0),now,id+":mark");this.markout(venue,market,price(yes?10000:0),now);this.db.prepare("INSERT OR IGNORE INTO settled_marks VALUES(?,?,?,?)").run(venue,market,yes?10000:0,now);this.db.prepare("DELETE FROM inventory WHERE venue=? AND market=?").run(venue,market);});}
+  settle(venue:Venue,market:string,yes:boolean,now:number){this.transaction(()=>{const id=venue+":"+market+":settlement";if(!this.record(id,"settlement",now,{yes}))return;this.mark(venue,market,price(yes?10000:0),now,id+":mark");this.markout(venue,market,price(yes?10000:0),now);this.write("INSERT OR IGNORE INTO settled_marks VALUES(?,?,?,?)",venue,market,yes?10000:0,now);this.write("DELETE FROM inventory WHERE venue=? AND market=?",venue,market);});}
   funding(id:string,venue:Venue,amount:MoneyInt,now:number){this.record(id,"funding",now,{venue,amount});}
   reconcile(id:string,actualEquityChangeNetFunding:MoneyInt,since:number,now:number){const s=this.summary(since);const expected=s.spread_pnl+s.inventory_pnl+s.fees_pnl;const delta=actualEquityChangeNetFunding-expected;this.addPnl(id,now,"unexplained_pnl",delta);return delta;}
   private scopeWhere(scope:PnlScope,alias=""){
