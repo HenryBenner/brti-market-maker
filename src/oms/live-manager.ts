@@ -36,11 +36,12 @@ export interface LiveTransport {
 const isTerminal=(o:OrderState)=>['FILLED','CANCELED','REJECTED','EXPIRED'].includes(o.status);
 const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+':'+q.side;
 const POSITION_READ_LAG_MS=5000; // Same bounded grace as fresh order-status 404s.
+const EXPIRED_POSITION_GRACE_MS=120000; // Bounded from the actual market close, never extended by a fill.
 class PositionDiscrepancyError extends Error{
   readonly diagnosticKey:string;
-  constructor(reason:string,ledgerNetYes:number,venueNetYes:number,lastFillAgeMs:number|null){
+  constructor(reason:string,ledgerNetYes:number,venueNetYes:number,lastFillAgeMs:number|null,expiredAgeMs?:number){
     const diagnosticKey=reason+' (ledger='+ledgerNetYes+', venue='+venueNetYes;
-    super(diagnosticKey+', lastFillAgeMs='+lastFillAgeMs+')');this.diagnosticKey=diagnosticKey;
+    super(diagnosticKey+', lastFillAgeMs='+lastFillAgeMs+(expiredAgeMs===undefined?'':', expiredAgeMs='+expiredAgeMs)+')');this.diagnosticKey=diagnosticKey;
   }
 }
 /** Dedicated-account OMS. Private executions are the only source of fill quantity/fee; REST confirms order state. */
@@ -50,6 +51,7 @@ export class LiveManager{
   private readonly known=new Map<string,CanonicalContract>();
   private readonly committed=new Map<string,bigint>();
   private readonly lastFillAt=new Map<string,number>();
+  private readonly expiredPositionDeferrals=new Set<string>();
   private readonly fair=new Map<string,{value:PriceInt;atMs:number;pricing?:PricingTelemetry}>();private readonly books=new Map<string,BookSnapshot>();
   paperPolyQuoteCancelLeadMs?:number;
   maintenancePending:()=>boolean=()=>false;
@@ -105,8 +107,24 @@ export class LiveManager{
     return Number.isFinite(age)?age:null;
   }
   private freshPositionRead(age:number|null){return age!==null&&age>=0&&age<POSITION_READ_LAG_MS;}
-  private deferPositionRead(venue:Venue,market:string,ledgerNetYes:number,venueNetYes:number,missing=false){
+  private hasMarketOpenOrders(venue:Venue,market:string,orders:readonly OrderObservation[]){
+    return orders.some(o=>o.marketId===market)||this.registry.active.some(o=>o.contract.venue===venue&&o.contract.marketId===market);
+  }
+  private deferPositionRead(venue:Venue,market:string,ledgerNetYes:number,venueNetYes:number,orders:readonly OrderObservation[],missing=false){
     const key=marketKey(venue,market),lastFillAgeMs=this.lastFillAge(key);
+    const c=this.known.get(key),expiredAgeMs=c===undefined?undefined:this.now()-c.windowEndMs;
+    if(ledgerNetYes!==0&&venueNetYes===0&&expiredAgeMs!==undefined&&expiredAgeMs>=0){
+      // A position can vanish from the active REST list before the result is available.
+      // Only defer if both the venue snapshot and local registry have no open orders.
+      if(Number.isFinite(expiredAgeMs)&&expiredAgeMs<EXPIRED_POSITION_GRACE_MS&&!this.hasMarketOpenOrders(venue,market,orders)){
+        if(!this.expiredPositionDeferrals.has(key)){
+          this.expiredPositionDeferrals.add(key);
+          this.report('Deferring expired position pending settlement '+JSON.stringify({venue,market,ledgerNetYes,expiredAgeMs}));
+        }
+        return;
+      }
+      throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,ledgerNetYes,venueNetYes,lastFillAgeMs,expiredAgeMs);
+    }
     if(this.freshPositionRead(lastFillAgeMs)){
       this.report('Deferring position discrepancy during async read lag '+JSON.stringify({venue,market,ledgerNetYes,venueNetYes,lastFillAgeMs,missing,quantityUnit:'0.01 contract'}));
       return;
@@ -338,17 +356,18 @@ export class LiveManager{
             const key=marketKey(c.venue,c.marketId);
             // A recent fill missing from REST is not evidence that its collateral has settled.
             if((this.venueNet.get(key)??0)!==0&&this.freshPositionRead(this.lastFillAge(key)))continue;
+            if(this.hasMarketOpenOrders(c.venue,c.marketId,a.orders))continue;
             const outcome=await resolveSettlement(c);
             // Stage confirmed settlements until the entire position snapshot is verified.
-            if(outcome!==undefined&&!this.registry.active.some(o=>marketKey(o.contract.venue,o.contract.marketId)===key))settlements.set(key,{contract:c,yes:outcome});
+            if(outcome!==undefined&&!this.hasMarketOpenOrders(c.venue,c.marketId,a.orders))settlements.set(key,{contract:c,yes:outcome});
           }
         }
         for(const p of a.positions){
           const key=marketKey(a.venue,p.marketId),expected=settlements.has(key)?0:this.venueNet.get(key)??0;
-          if(p.netYes!==expected){this.deferPositionRead(a.venue,p.marketId,expected,p.netYes);positionDeferred=true;positionsVerified=false;}
+          if(p.netYes!==expected){this.deferPositionRead(a.venue,p.marketId,expected,p.netYes,a.orders);positionDeferred=true;positionsVerified=false;}
         }
         for(const [key,net] of this.venueNet)if(key.startsWith(a.venue+':')&&net!==0&&!settlements.has(key)&&!a.positions.some(p=>marketKey(a.venue,p.marketId)===key)){
-          this.deferPositionRead(a.venue,key.slice(a.venue.length+1),net,0,true);positionDeferred=true;positionsVerified=false;
+          this.deferPositionRead(a.venue,key.slice(a.venue.length+1),net,0,a.orders,true);positionDeferred=true;positionsVerified=false;
         }
       }
       if(accounts.length!==2||new Set(accounts.map(a=>a.venue)).size!==2)throw new Error('incomplete account reconciliation snapshot');
@@ -399,7 +418,7 @@ export class LiveManager{
     const key=marketKey(c.venue,c.marketId);if(this.settled.has(key)||this.registry.active.some(o=>marketKey(o.contract.venue,o.contract.marketId)===key))return;
     const before=this.capital.paperBankroll(c.venue),realized=before===undefined?0n:this.ledger.settlementPnl(c.venue,c.marketId,yes);
     const now=this.now(),net=this.venueNet.get(key)??0;this.ledger.settle(c.venue,c.marketId,yes,now);this.venueNet.set(key,qty(0));this.net.set(c.id,qty((this.net.get(c.id)??0)-net));
-    this.capital.settle(c.venue,c.eventId,this.committed.get(key)??0n,realized);this.committed.delete(key);this.settled.add(key);
+    this.capital.settle(c.venue,c.eventId,this.committed.get(key)??0n,realized);this.committed.delete(key);this.settled.add(key);this.expiredPositionDeferrals.delete(key);
     if(before!==undefined){const after=this.capital.paperBankroll(c.venue)!;this.ledger.record(key+':paper-bankroll','paper_bankroll_settlement',now,{venue:c.venue,market:c.marketId,before,realizedPnl:realized,after,netEquity:this.capital.paperNetEquity(c.venue),available:this.capital.available(c.venue)});
       this.report('Paper bankroll settlement '+c.venue+' bankroll_micros='+after+' realized_pnl_micros='+realized);
       if(after===0n&&before>0n){this.report('Paper bankroll depleted: '+c.venue+'; venue quoting paused');void this.cancelMany(this.registry.active.filter(o=>o.contract.venue===c.venue));}

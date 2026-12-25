@@ -107,4 +107,52 @@ for(const venue of ['kalshi','polymarket-us'] as const){
     assert.equal(await h.m.reconcile(settle),true);assert(!h.m.halted);assert.equal(settlementReads,1);assert(!h.m.hasExposure(h.c));
     assert.equal(h.m.venueNet.get(h.key),0);assert.equal(h.m.capital.available(venue),100620000n);
   });
+  test(venue+' expired missing position with no orders waits for confirmed settlement and logs once',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');
+    const available=h.m.capital.available(venue);let outcome:boolean|undefined;
+    const settle=async()=>outcome;
+    h.at(h.c.windowEndMs);
+    assert.equal(await h.m.reconcile(settle),false);assert(!h.m.halted);
+    h.at(h.c.windowEndMs+8000);assert.equal(await h.m.reconcile(settle),false);assert(!h.m.halted);
+    assert.equal(h.emergencies(),0);assert(h.m.hasExposure(h.c));assert.equal(h.m.venueNet.get(h.key),100);assert.equal(h.m.capital.available(venue),available);
+    const logs=h.logs.filter(s=>s.startsWith('Deferring expired position pending settlement '));
+    assert.equal(logs.length,1);
+    assert.deepEqual(JSON.parse(logs[0].slice(logs[0].indexOf('{'))),{venue,market:h.c.marketId,ledgerNetYes:100,expiredAgeMs:0});
+    h.at(h.c.windowEndMs+30000);outcome=true;h.balance(100620000n);
+    assert.equal(await h.m.reconcile(settle),true);assert(!h.m.halted);assert(!h.m.hasExposure(h.c));assert.equal(h.m.venueNet.get(h.key),0);
+    assert.equal(h.m.capital.available(venue),100620000n);
+  });
+  test(venue+' explicitly zero expired position has a strict 120s grace deadline',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');h.positions([h.position(0)]);
+    const available=h.m.capital.available(venue);h.at(h.c.windowEndMs+119999);
+    assert.equal(await h.m.reconcile(),false);assert(!h.m.halted);assert.equal(h.m.capital.available(venue),available);
+    h.at(h.c.windowEndMs+120000);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert(h.m.halted);assert.equal(h.emergencies(),1);assert.match(h.m.reason!,/position discrepancy .*\(ledger=100, venue=0, lastFillAgeMs=1019000, expiredAgeMs=120000\)/);
+    assert.equal(h.logs.filter(s=>s.startsWith('Deferring expired position pending settlement')).length,1);
+  });
+  test(venue+' active missing position just before expiration remains fail-closed',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');
+    h.at(h.c.windowEndMs-1);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.equal(h.m.reason,'account position missing '+h.key+' (ledger=100, venue=0, lastFillAgeMs=898999)');assert(h.m.halted);
+  });
+  test(venue+' expired missing position with a locally active order cannot use settlement grace',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());h.at(880000);await h.fill('BID','partial',200,899900);
+    h.at(h.c.windowEndMs+100);let reads=0;
+    assert.equal(await h.m.reconcile(async()=>{reads++;return true;}),false);await h.m.waitEmergency();
+    assert(h.m.halted);assert.match(h.m.reason!,/account position missing .*expiredAgeMs=100/);
+    assert.equal(reads,0);assert(h.m.hasExposure(h.c));
+  });
+  test(venue+' expired missing position with an exchange open order cannot settle or defer',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');
+    h.transport.accounts=async()=>h.accounts().map(a=>a.venue===venue?{...a,orders:[{venue,id:'oid:first',clientId:'first',marketId:h.c.marketId,status:'RESTING',remaining:qty(100),filled:qty(0)}]}:a);
+    h.at(h.c.windowEndMs+8000);let reads=0;
+    assert.equal(await h.m.reconcile(async()=>{reads++;return true;}),false);await h.m.waitEmergency();
+    assert(h.m.halted);assert.match(h.m.reason!,/account position missing .*expiredAgeMs=8000/);
+    assert.equal(reads,0);assert(h.m.hasExposure(h.c));
+  });
+  test(venue+' an expired nonzero position discrepancy cannot use settlement grace',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());await h.fill('BID');h.positions([h.position(200)]);
+    h.at(h.c.windowEndMs+8000);assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert(h.m.halted);assert.match(h.m.reason!,/position discrepancy .*ledger=100, venue=200/);
+  });
 }
