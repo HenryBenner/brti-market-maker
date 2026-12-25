@@ -1,5 +1,8 @@
 import { createPrivateKey,sign,type KeyObject } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import {Agent} from 'undici';
+/** A single persistent pool per origin, shared by both venue clients. */
+export const restDispatcher=new Agent({keepAliveTimeout:30_000,keepAliveMaxTimeout:60_000,connections:10,pipelining:1});
 export function edKey(secret: string): KeyObject {
   if(secret.includes("PRIVATE KEY")) {
     const key=createPrivateKey(secret.replace(/\\n/g,"\n"));
@@ -96,7 +99,8 @@ export async function rateLimited(bucket:TokenBucket,cost:number,priority:Reques
   }
 }
 export async function requestJson(fetcher:typeof fetch,url:string,method:string,headers:Record<string,string>,body?:unknown):Promise<unknown>{
-  const result=await fetcher(url,{method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+  const options:RequestInit&{dispatcher:Agent}={method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000),dispatcher:restDispatcher};
+  const result=await fetcher(url,options);
   const path=new URL(url).pathname;
   if(!result.ok||(path==='/trade-api/v2/exchange/status'&&result.status!==200)||(method==='POST'&&path==='/trade-api/v2/portfolio/events/orders/batched'&&result.status!==201)){
     let code:string|undefined,details:string|undefined,message:string|undefined;

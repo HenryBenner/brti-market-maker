@@ -11,6 +11,7 @@ export class KalshiClient {
   get cancelBatchSize(){return Math.min(20,Math.max(1,Math.floor(this.writes.urgentChunkCapacity/2)));}
   get createBatchSize(){return Math.min(4,Math.floor(this.writes.ordinaryCapacity/10));}
   blockPlacements(){this.blocked=true;}
+  warmup(){return this.request('GET','/trade-api/v2/exchange/status');}
   request=async(method:string,path:string,body?:unknown,urgent:RequestPriority=false,cost=10):Promise<unknown>=>{
     if(!path.startsWith("/trade-api/v2/")) throw new Error("Kalshi path must include V2 prefix");
     if(method!=="GET"&&!this.allowWrites) throw new Error("Kalshi writes are disabled");
