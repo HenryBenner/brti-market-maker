@@ -40,9 +40,9 @@ test('Kalshi discovered shard metadata, matching group per shard, missing and fa
   const request:Sender=async(method,path,body,priority,cost)=>{calls.push({method,path,body,priority,cost});const x=body as any;if(path.endsWith('/create')){if(x.exchange_index===9)throw new Error('group unavailable');return {order_group_id:'g'+x.exchange_index,exchange_index:x.exchange_index};}if(method==='DELETE')return {orders:x.orders.map((o:any)=>({order_id:o.order_id}))};if(path.endsWith('/batched'))return {orders:x.orders.map((o:any)=>({client_order_id:o.client_order_id,order_id:'id-'+o.client_order_id}))};return {order_id:'id-single'};};
   const k={request,cancelBatchSize:3,createBatchSize:4,blockPlacements(){}} as unknown as KalshiClient,p={request:async()=>({}),blockPlacements(){}} as unknown as PolyClient;
   const t=await createLiveTransport(k,p,()=>true,10,()=>[a,b,bad,missing],qty(100));
-  assert.deepEqual(calls.map(x=>x.body.exchange_index),[3,7,9]);assert(t.trackedGroup!('g3'));assert(t.trackedGroup!('g7'));
+  assert.deepEqual(calls.map(x=>x.body.exchange_index),[3,7,9]);assert(calls.every(x=>x.body.contracts_limit_fp==='10.00'));assert(t.trackedGroup!('g3'));assert(t.trackedGroup!('g7'));
   const q1=quote('kalshi',{contract:a,qty:qty(100),clientId:'a'}),q2=quote('kalshi',{contract:b,qty:qty(100),clientId:'b'});
-  await t.placeBatch!('kalshi',[q1,q2]);assert.deepEqual(calls.filter(x=>x.path.endsWith('/batched')).map(x=>[x.body.orders[0].order_group_id,x.body.orders[0].exchange_index]),[['g3',3],['g7',7]]);
+  await t.placeBatch!('kalshi',[q1,q2]);assert.deepEqual(calls.filter(x=>x.path.endsWith('/batched')).map(x=>[x.body.orders[0].order_group_id,x.body.orders[0].exchange_index]),[['g3',3],['g7',7]]);assert(calls.filter(x=>x.path.endsWith('/batched')).every(x=>x.body.orders.every((o:any)=>o.post_only===true&&o.cancel_order_on_pause===true)));
   assert(!t.readyForQuote!({...q1,contract:missing}));assert(!t.readyForQuote!({...q1,contract:bad}));assert(!t.readyForQuote!({...q1,qty:qty(200)}));
   await assert.rejects(t.place({...q1,contract:missing}));
   await t.cancelBatch!('kalshi',Array.from({length:8},(_,i)=>state({...q1,clientId:'cancel'+i},'oid'+i)));

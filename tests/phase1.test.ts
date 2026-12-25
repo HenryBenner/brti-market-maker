@@ -34,7 +34,7 @@ test("Kalshi bids-only inversion, sequenced deltas",()=>{
  assert.throws(()=>books.handle({type:"orderbook_delta",sid:1,seq:4,msg:{market_ticker:"x",side:"yes",price_dollars:"0.45",delta_fp:"1.00"}}));
 });
 test("post-only GTD V2 and async V1 payloads use canonical YES price",()=>{
- const k=kalshiPayload(quote(),"group",0);assert.equal(k.post_only,true);assert.equal(k.expiration_time,885);assert.equal(k.count,"5.00");assert.equal(k.price,"0.5100");
+ const k=kalshiPayload(quote(),"group",0);assert.equal(k.post_only,true);assert.equal(k.cancel_order_on_pause,true);assert.equal(k.order_group_id,"group");assert.throws(()=>kalshiPayload(quote(),"",0));assert.equal(k.expiration_time,885);assert.equal(k.count,"5.00");assert.equal(k.price,"0.5100");
  const p=polyPayload(quote("polymarket-us",{side:"ASK"}),0);assert.equal(p.intent,"ORDER_INTENT_BUY_SHORT");assert.equal(p.price.value,"0.5100");assert.equal(p.tif,"TIME_IN_FORCE_GOOD_TILL_DATE");assert.equal(p.goodTillTime,new Date(885000).toISOString());assert.equal(p.synchronousExecution,false);assert.equal(p.participateDontInitiate,true);
  assert.throws(()=>kalshiPayload(quote(),"group",890000));assert.throws(()=>assertNonCrossing([quote(),quote("kalshi",{clientId:"2",side:"ASK",price:price(5000)})]));
 });
@@ -62,3 +62,9 @@ test("private fill fees come from execution messages, not estimates",()=>{
  assert.equal(parsePolyFill({orderSubscriptionUpdate:{execution:{...execution,commissionNotionalCollected:undefined}}})?.fee,0n);
 });
 
+
+test('Kalshi exchange group accepts whole contracts only and preserves shard routing',async()=>{
+ const calls:unknown[]=[];const e=new KalshiExecutor(async(_method,_path,body)=>{calls.push(body);return {order_group_id:'g'};},'');
+ for(const q of [qty(0),qty(-100),qty(150)])assert.throws(()=>e.createGroup(q,3),/whole contracts/);
+ await e.createGroup(qty(300),3);assert.deepEqual(calls,[{contracts_limit_fp:'3.00',exchange_index:3}]);
+});
