@@ -1,9 +1,11 @@
 import { KalshiAuth } from "./auth.js";
 import { requestJson,configuredBucket,rateLimited,type RequestPriority } from "../common.js";
+import type {LatencyObserver} from '../../core/action-latency.js';
 export const KALSHI_DEMO={rest:"https://demo-api.kalshi.co",ws:"wss://demo-api.kalshi.co/trade-api/ws/v2"};
 export const KALSHI_PROD={rest:"https://external-api.kalshi.com",ws:"wss://external-api-ws.kalshi.com/trade-api/ws/v2"};
 export class KalshiClient {
   private readonly reads;private readonly writes;private blocked=false;
+  private latency?:LatencyObserver;
   constructor(readonly auth:KalshiAuth,readonly env=KALSHI_DEMO,private readonly fetcher=fetch,private readonly allowWrites=false){
     this.reads=configuredBucket("KALSHI_READ",allowWrites?[200,600,20]:[20,40,0],allowWrites,10);
     this.writes=configuredBucket("KALSHI_WRITE",allowWrites?[100,100,20]:[20,60,20],allowWrites,10);
@@ -11,13 +13,14 @@ export class KalshiClient {
   get cancelBatchSize(){return Math.min(20,Math.max(1,Math.floor(this.writes.urgentChunkCapacity/2)));}
   get createBatchSize(){return Math.min(4,Math.floor(this.writes.ordinaryCapacity/10));}
   blockPlacements(){this.blocked=true;}
+  observeLatency(observer:LatencyObserver){this.latency=observer;}
   warmup(){return this.request('GET','/trade-api/v2/exchange/status');}
   request=async(method:string,path:string,body?:unknown,urgent:RequestPriority=false,cost=10):Promise<unknown>=>{
     if(!path.startsWith("/trade-api/v2/")) throw new Error("Kalshi path must include V2 prefix");
     if(method!=="GET"&&!this.allowWrites) throw new Error("Kalshi writes are disabled");
     return rateLimited(method==="GET"?this.reads:this.writes,cost,urgent,this.allowWrites&&(method==="GET"||!!urgent),()=>{
       if(this.blocked&&method!=="GET"&&!urgent)throw new Error("Kalshi placements blocked by emergency halt");
-      return requestJson(this.fetcher,this.env.rest+path,method,this.auth.headers(method,path),body);
+      return requestJson(this.fetcher,this.env.rest+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'kalshi',observe:this.latency}:undefined);
     });
   };
   markets(series:string){return this.request("GET","/trade-api/v2/markets?status=open&series_ticker="+encodeURIComponent(series));}

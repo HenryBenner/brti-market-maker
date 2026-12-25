@@ -10,6 +10,7 @@ import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isN
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 import type {StrategySettings} from '../config/strategy.js';
 import {QuoteMotion,inventoryRoom,capQuote} from '../risk/quote-controls.js';
+import {actionTrigger,withActionTrigger,type ActionTrigger} from '../core/action-latency.js';
 
 export interface BatchPlacementResult {
   accepted:ReadonlyMap<string,string>;
@@ -57,6 +58,7 @@ export class LiveManager{
   private readonly expiredPositionDeferrals=new Set<string>();
   private motion?:QuoteMotion;private motionMaxBookAge=1500;private minStrategyClip?:QtyInt;
   private readonly fastInvalidated=new Set<string>();
+  private readonly fastTriggers=new Map<string,ActionTrigger>();
   private readonly fair=new Map<string,{value:PriceInt;atMs:number;pricing?:PricingTelemetry}>();private readonly books=new Map<string,BookSnapshot>();
   paperPolyQuoteCancelLeadMs?:number;
   maintenancePending:()=>boolean=()=>false;
@@ -85,16 +87,22 @@ export class LiveManager{
     const now=this.now(),peers=this.contracts.filter(c=>c.id===q.contract.id&&c.venue!==q.contract.venue);
     return [q.contract,...peers].every(c=>{const b=this.books.get(marketKey(c.venue,c.marketId));return !!b&&now>=b.atMs&&now-b.atMs<=this.motionMaxBookAge&&(!b.bids[0]||!b.asks[0]||b.bids[0].price<b.asks[0].price);});
   }
+  private motionReason(o:OrderState,now=this.now()){
+    const reason=this.motion?.reason(o,now);
+    if(reason&&!this.fastTriggers.has(o.clientId))this.fastTriggers.set(o.clientId,reason==='quote TTL'?{source:'quote_ttl',t_ws_recv:null}:actionTrigger()??{source:'quote_watchdog',t_ws_recv:null});
+    return reason;
+  }
   /** Event-driven and timer callers share the normal reserved, confirmed cancel path. */
   async cancelStaleQuotes(now=this.now()){
     if(!this.motion||this.halted)return;
     const active=this.registry.active,ids=new Set(active.map(o=>o.clientId));
     this.motion.prune(ids);
     for(const id of this.fastInvalidated)if(!ids.has(id)){this.fastInvalidated.delete(id);this.motion.forget(id);}
+    for(const id of this.fastTriggers.keys())if(!ids.has(id))this.fastTriggers.delete(id);
     const cancel:OrderState[]=[],audits:{id:string;data:Record<string,unknown>}[]=[];
     for(const o of active){
       if(this.fastInvalidated.has(o.clientId)||o.status==='CANCEL_PENDING')continue;
-      const reason=this.motion.reason(o,now);
+      const reason=this.motionReason(o,now);
       if(!reason)continue;
       this.fastInvalidated.add(o.clientId);cancel.push(o);
       audits.push({id:o.clientId,data:{venue:o.contract.venue,market:o.contract.marketId,side:o.side,reason,ageMs:o.createdMs===undefined?undefined:now-o.createdMs}});
@@ -251,7 +259,7 @@ export class LiveManager{
       if(failure)throw failure.error;
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
       for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectPostOnly(q,e);}
-      await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.fastInvalidated.has(q.clientId)||this.motion?.reason(this.registry.get(q.clientId)!,this.now())||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
+      await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
     }catch(e){
       this.report('Order create failed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));
       // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
@@ -284,7 +292,8 @@ export class LiveManager{
     }
     for(const [venue,xs] of groups)for(let i=0;i<xs.length;i+=this.transport.cancelBatch?20:1){
       const chunk=xs.slice(i,i+(this.transport.cancelBatch?20:1));
-      const task=(async()=>{
+      const trigger=chunk.map(o=>this.fastTriggers.get(o.clientId)).filter((x):x is ActionTrigger=>!!x).sort((a,b)=>(a.t_ws_recv??Infinity)-(b.t_ws_recv??Infinity))[0]??actionTrigger()??{source:'non_ws',t_ws_recv:null};
+      const task=withActionTrigger(trigger,async()=>{
         let acknowledged=false,cancelError:unknown;
         try{if(this.transport.cancelBatch&&chunk.length>1)await this.transport.cancelBatch(venue,chunk);else await this.transport.cancel(venue,chunk[0].venueOrderId!,chunk[0].contract.marketId);acknowledged=true;}catch(e){cancelError=e;this.report('Cancel acknowledgement failed; checking authoritative state '+JSON.stringify({venue,orders:chunk.map(o=>({orderId:o.venueOrderId,market:o.contract.marketId})),...errorDetails(e)}));}
         for(const o of chunk)if(this.registry.get(o.clientId)?.status==='CANCEL_PENDING')this.cancelSent.set(o.clientId,this.now());
@@ -297,7 +306,7 @@ export class LiveManager{
           if(chunk.length===1&&this.transport.deferCancelConfirmation&&isNotFound(cancelError)&&this.deferOrderRead(o,e))return;
           if(!this.deferMaintenanceRead(e))this.halt('unable to verify cancellation: '+detail.message);
         }}));
-      })().finally(()=>{for(const o of chunk)this.cancelling.delete(o.clientId);});
+      }).finally(()=>{for(const o of chunk)this.cancelling.delete(o.clientId);});
       for(const o of chunk)this.cancelling.set(o.clientId,task);waiting.push(task);
     }
     const results=await Promise.allSettled(waiting);for(const r of results)if(r.status==='rejected'){const detail=errorDetails(r.reason);this.report('Cancellation task failed '+JSON.stringify(detail));this.halt('cancellation task failed: '+detail.message);}
@@ -327,7 +336,7 @@ export class LiveManager{
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
       const cancel:OrderState[]=[],reductions:{order:OrderState;target:QtyInt}[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));
-        if(!w||w.price!==o.price||this.quoteBlocked||this.fastInvalidated.has(o.clientId)||this.motion?.reason(o,this.now())||!ready()||!ready(w))cancel.push(o);
+        if(!w||w.price!==o.price||this.quoteBlocked||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
         else if(w.qty<o.remaining){
           if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status))reductions.push({order:o,target:w.qty});
           else if(!this.reducing.has(o.clientId))cancel.push(o);

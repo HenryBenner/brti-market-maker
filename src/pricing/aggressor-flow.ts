@@ -1,3 +1,4 @@
+import {wsReceipt} from '../core/action-latency.js';
 import {array,object,socketJson,type SocketFactory,nativeSocket} from '../venues/common.js';
 export type AggressorSource='coinbase'|'kraken'|'binance';
 export type SpotAsset='BTC'|'ETH'|'SOL';
@@ -27,7 +28,7 @@ export function openAggressorStreams(onTrade:(t:SpotTrade,raw:unknown)=>void,onD
     const ws=factory(url,{}),seen=new Set<string>();let failed=false;
     const fail=(reason:string)=>{if(!failed){failed=true;onDisconnect(source+' aggressor '+reason,source);}};
     ws.addEventListener('open',()=>{if(source==='coinbase')ws.send(JSON.stringify({type:'subscribe',channel:'market_trades',product_ids:[asset+'-USD']}));if(source==='kraken')ws.send(JSON.stringify({method:'subscribe',params:{channel:'trade',symbol:[asset+'/USD'],snapshot:false}}));});
-    ws.addEventListener('message',e=>{try{const f=socketJson(e.data);if(f.success===false||f.type==='error')throw new Error('subscription rejected');for(const t of parseAggressors(source,f,Date.now())){if(seen.has(t.id))continue;seen.add(t.id);if(seen.size>5000)seen.delete(seen.keys().next().value!);onTrade(t,f);}}catch{fail('parse error');ws.close();}});
+    ws.addEventListener('message',wsReceipt<MessageEvent>(source+'_trade',e=>{try{const f=socketJson(e.data);if(f.success===false||f.type==='error')throw new Error('subscription rejected');for(const t of parseAggressors(source,f,Date.now())){if(seen.has(t.id))continue;seen.add(t.id);if(seen.size>5000)seen.delete(seen.keys().next().value!);onTrade(t,f);}}catch{fail('parse error');ws.close();}}));
     ws.addEventListener('error',()=>fail('error'));ws.addEventListener('close',()=>fail('disconnected'));return ws;
   });
 }

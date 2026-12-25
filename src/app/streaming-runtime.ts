@@ -31,6 +31,7 @@ import {PaperTransport} from '../sim/streaming-paper.js';
 import {kalshiTrade} from './orchestrator.js';
 import {polyMaintenance} from '../venues/polymarket-us/executor.js';
 import {scheduleSocketWarmup} from './socket-warmup.js';
+import {actionTrigger,withActionTrigger,type ActionTrigger,type RestActionLatency} from '../core/action-latency.js';
 const stringify=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x);
 /** Retry only tagged transient read-only settlement failures, never accounting exceptions. */
 export class PaperSettlementRetry{
@@ -99,6 +100,7 @@ export async function runStreaming(live:boolean){
   const path=join(process.env.DATA_DIR??'data',(live?'live-':'stream-paper-')+Date.now()+'.db');mkdirSync(process.env.DATA_DIR??'data',{recursive:true});const ledger=new Ledger(path,{onError:e=>{manager?.halt('ledger persistence failed: '+errorDetails(e).message);logThrottled('Ledger persistence failed','writer',errorDetails(e),5000);}});
   ledger.recordRunConfig(startupConfig(mode,profile,breakerMode,Date.now(),settings));
   ledger.record('strategy-config','strategy_config',Date.now(),{strategy:profile.strategy,paper:settings});
+  if(live){let seq=0;const observe=(event:RestActionLatency)=>ledger.recordAudit('rest-action:'+ ++seq,'rest_action_latency',Math.floor(event.t_ack??event.t_send),event);k.observeLatency(observe);p.observeLatency(observe);}
   if(risk)ledger.record('live-risk-config','live_risk_config',Date.now(),risk);
   const paperBreaker=live?undefined:new PaperBreaker(ledger,breakerMode);
   let contracts=initial,privateStream:PolyPrivateStream|undefined,kalshiPrivateReady=false;
@@ -129,8 +131,10 @@ export async function runStreaming(live:boolean){
   const settlementRetry=new PaperSettlementRetry();
   const guard=new ToxicityGuard([{cancelSide:(side,reason)=>m.cancelSide(side,reason),cancelAll:async reason=>{m.halt(reason);await m.waitEmergency();}}],{gammaPauseSeconds:profile.gammaPauseSeconds,gammaProtectWings:profile.gammaProtectWings,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10000},e=>onFatal(String(e)));
   const l2Flow=new Map([['coinbase',new FlowZScore()],['kraken',new FlowZScore()]]);
+  let latestInput:ActionTrigger|undefined;
+  const rememberInput=()=>{const trigger=actionTrigger();if(trigger)latestInput=trigger;};
   const fastCancel=(now=Date.now())=>{void m.cancelStaleQuotes(now).catch(e=>onFatal(String(e)));};
-  const underlying=(source:string,value:number)=>{const now=Date.now();paper?.step({kind:'clock',atMs:now});m.observeUnderlying(source,value);fastCancel(now);};
+  const underlying=(source:string,value:number)=>{rememberInput();const now=Date.now();paper?.step({kind:'clock',atMs:now});m.observeUnderlying(source,value);fastCancel(now);};
   function fastRisk(now:number,z=0,depleted=false){
     if(m.halted)return; // The emergency halt already cancels and prevents new orders.
     // L2 OFI triggers immediately even when fair marks are still warming up.
@@ -146,8 +150,8 @@ export async function runStreaming(live:boolean){
     const books=new KalshiBooks(),valid=()=>!stopping&&gen===marketGen;
     const fail=(reason:string)=>{if(!valid()||marketFailure)return;marketFailure=true;marketFailureReason=reason;void m.cancelAll(reason);if(live&&everReady&&(!inMaintenance()||/frame error|parse|subscription/i.test(reason)))onFatal(reason);marketRetry=setTimeout(marketConnect,2000);};
     const tickers=contracts.filter(c=>c.venue==='kalshi').map(c=>c.marketId),slugs=contracts.filter(c=>c.venue==='polymarket-us').map(c=>c.marketId);
-    if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){m.setBook(b);paper?.step({kind:'book',atMs,book:b});fastCancel(atMs);planner.book(b);}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},fail,()=>{},nativeSocket,false));
-    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book'){m.setBook(event.book);}paper?.step(event);if(event.kind==='book'){fastCancel(event.atMs);planner.book(event.book);}},fail));
+    if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){rememberInput();m.setBook(b);paper?.step({kind:'book',atMs,book:b});fastCancel(atMs);planner.book(b);}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},fail,()=>{},nativeSocket,false));
+    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book'){rememberInput();m.setBook(event.book);}paper?.step(event);if(event.kind==='book'){fastCancel(event.atMs);planner.book(event.book);}},fail));
   }
   function priceConnect(){
     clearTimeout(feedRetry);feedRetry=undefined;const gen=++feedGen;for(const ws of feedSockets)ws.close();feedSockets=[];feedFailure=false;feedFailureReason=undefined;planner.resetFeeds();for(const source of l2Flow.keys())l2Flow.set(source,new FlowZScore());
@@ -155,7 +159,7 @@ export async function runStreaming(live:boolean){
     feedSockets.push(openBrti(brtiAuth,t=>{if(valid()){underlying('brti-'+t.hz,t.value);planner.brti(t);if(t.hz===5)fastRisk(t.receivedMs);}},fail),...openSpotStreams(t=>{if(valid()){underlying(t.source,(t.bid+t.ask)/2);planner.spot(t);fastRisk(t.atMs,l2Flow.get(t.source)?.update(t.atMs,t.signedFlow)??0,t.depleted);}},fail,asset));
     function connectAggressor(source:typeof sources[number]){
       if(!valid())return;
-      const ws=openAggressorStreams(t=>{if(valid())planner.trade(t);},(reason,s)=>{
+      const ws=openAggressorStreams(t=>{if(valid()){rememberInput();planner.trade(t);}},(reason,s)=>{
         if(!valid())return;planner.forgetTrades(s);logThrottled('Aggressor reconnect',s,{source:s,reason},5000);ws.close();feedSockets=feedSockets.filter(x=>x!==ws);setTimeout(()=>{if(valid())connectAggressor(s);},2000);
       },asset,[source])[0];feedSockets.push(ws);
     }
@@ -171,9 +175,10 @@ export async function runStreaming(live:boolean){
       if(f.type==='user_order')m.onOrder(kalshiOrder(f.msg));
       handleKalshiGroupUpdate(f,id=>transport.trackedGroup?.(id)===true,onFatal,id=>{
         const action=groupWindow!.trigger(id);if(action==='duplicate')return;
-        const event={groupId:id,action,windowEndMs:groupWindow!.windowEndMs};ledger.record('group-trigger:'+id,'kalshi_group_trigger',Date.now(),event);log('Kalshi order group triggered',event);
+        const event={groupId:id,action,windowEndMs:groupWindow!.windowEndMs};
         if(action==='halt')onFatal('consecutive Kalshi order group triggers: '+id);
         else{liveReconciled=false;void m.cancelAll('Kalshi group cooldown').catch(e=>onFatal(errorDetails(e).message));}
+        ledger.recordAudit('group-trigger:'+id,'kalshi_group_trigger',Date.now(),event);setImmediate(()=>log('Kalshi order group triggered',event));
       });
     },fail));
     privateStream=new PolyPrivateStream(p,f=>{if(privateClosed)return;const fill=parsePolyFill(f);if(fill)m.onFill(fill);const obs=parsePolyOrderUpdate(f);if(obs)m.onOrder(obs);},fail);privateSockets.push(privateStream.connect());
@@ -211,7 +216,8 @@ export async function runStreaming(live:boolean){
         if(lastPauseKey!==undefined){log('Quote readiness restored',{eligibleContracts:plan.eligible.length});lastPauseKey=undefined;}
         if(plan.throttled.size){for(const side of ['BID','ASK'] as const)if([...plan.throttled].some(x=>x.endsWith(':'+side)))void m.cancelSide(side,'toxic flow');}
       }
-      void m.quote(desired,q=>canQuote()&&Date.now()-now<1000&&latestReady&&(!q||!guard.blockedSide(q.side,Date.now())&&desired.some(x=>x.contract.venue===q.contract.venue&&x.contract.marketId===q.contract.marketId&&x.side===q.side&&x.price===q.price&&x.qty===q.qty))).finally(()=>{inTick=false;});
+      const trigger:ActionTrigger=latestInput?{source:'quote_tick:'+latestInput.source,t_ws_recv:latestInput.t_ws_recv}:{source:'quote_tick',t_ws_recv:null};
+      void withActionTrigger(trigger,()=>m.quote(desired,q=>canQuote()&&Date.now()-now<1000&&latestReady&&(!q||!guard.blockedSide(q.side,Date.now())&&desired.some(x=>x.contract.venue===q.contract.venue&&x.contract.marketId===q.contract.marketId&&x.side===q.side&&x.price===q.price&&x.qty===q.qty)))).finally(()=>{inTick=false;});
       // Let the timer keep monitoring while quote operations are pending. The OMS serializes submissions.
       inTick=false;
     }catch(e){inTick=false;onFatal(e instanceof Error?e.message:'runtime invariant');}

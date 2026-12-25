@@ -1,3 +1,4 @@
+import {wsReceipt} from '../../core/action-latency.js';
 import { parsePrice,parseQty,qty,complement,type PriceInt,type QtyInt } from "../../core/fixed-point.js";
 import type { BookSnapshot,Level,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
@@ -49,7 +50,7 @@ export function openKalshiStream(url:string,auth:KalshiAuth,tickers:string[],onF
   let failed=false;
   const fail=(reason:string)=>{if(failed)return;failed=true;onDisconnect(reason);ws.close();};
   ws.addEventListener("open",()=>{try{if(failed)return;if(tickers.length)ws.send(JSON.stringify({id:1,cmd:"subscribe",params:{channels:["orderbook_delta","trade"],market_tickers:tickers}}));if(includePrivate)ws.send(JSON.stringify({id:2,cmd:"subscribe",params:{channels:["fill","user_orders","market_positions","market_lifecycle_v2","order_group_updates"]}}));onOpen();}catch(e){fail('Kalshi subscription failed: '+privateErrorMessage(e));}});
-  ws.addEventListener("message",evt=>{let frame:Record<string,unknown>|undefined;try{if(failed)return;frame=socketJson(evt.data);if(frame.type==="error")throw privateSubscriptionError('exchange subscription error',frame.msg);if(includePrivate&&(typeof frame.type!=='string'||!frame.type))throw new Error('missing Kalshi frame type');onFrame(frame);}catch(e){const reason=includePrivate?reportPrivateFrameError('kalshi',frame,e):privateErrorMessage(e);fail("Kalshi stream parse/subscription failure: "+reason);}});
+  ws.addEventListener("message",wsReceipt<MessageEvent>(includePrivate?"kalshi_private":"kalshi_market",evt=>{let frame:Record<string,unknown>|undefined;try{if(failed)return;frame=socketJson(evt.data);if(frame.type==="error")throw privateSubscriptionError('exchange subscription error',frame.msg);if(includePrivate&&(typeof frame.type!=='string'||!frame.type))throw new Error('missing Kalshi frame type');onFrame(frame);}catch(e){const reason=includePrivate?reportPrivateFrameError('kalshi',frame,e):privateErrorMessage(e);fail("Kalshi stream parse/subscription failure: "+reason);}}));
   ws.addEventListener("error",evt=>fail("Kalshi stream error"+privateSocketReason(evt)));ws.addEventListener("close",evt=>fail("Kalshi stream closed"+privateSocketReason(evt)));return ws;
 }
 

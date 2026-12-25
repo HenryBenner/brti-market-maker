@@ -1,3 +1,4 @@
+import {wsReceipt} from '../../core/action-latency.js';
 import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,errorDetails,type SocketFactory } from "../common.js";
 import type { PolyClient } from "./client.js";
@@ -75,11 +76,11 @@ export class PolyPrivateStream{
       void this.client.positions().then(raw=>{if(!current())return;for(const p of parsePositionSnapshot(raw))this.positions.set(p.marketId,p);this.bootstrapped=true;for(const f of this.queued){try{this.apply(f);}catch(e){badFrame(f,e);break;}}this.queued=[];}).catch(e=>bootstrapFailure('position',e));
       void this.client.request("GET","/v1/account/balances").then(raw=>{if(!current())return;balanceSnapshot(raw);this.balanceReady=true;}).catch(e=>bootstrapFailure('balance',e));
     }catch(e){fail('PolyUS private subscription failed: '+privateErrorMessage(e));}});
-    ws.addEventListener("message",evt=>{let f:Record<string,unknown>|undefined;try{if(!current())return;f=socketJson(evt.data);if(!Object.keys(f).length)throw new Error('empty PolyUS private frame');if(f.error!=null)throw privateSubscriptionError('subscription error',f.error);
+    ws.addEventListener("message",wsReceipt<MessageEvent>("poly_private",evt=>{let f:Record<string,unknown>|undefined;try{if(!current())return;f=socketJson(evt.data);if(!Object.keys(f).length)throw new Error('empty PolyUS private frame');if(f.error!=null)throw privateSubscriptionError('subscription error',f.error);
       if('orderSubscriptionSnapshot' in f){const s=object(f.orderSubscriptionSnapshot);if(s.orders!=null)for(const o of array(s.orders))polyOrder(o);if(f.requestId==="ORDER_SNAPSHOT")this.ordersReady=s.eof===true;}
       if('accountBalancesSnapshot' in f){balanceSnapshot(f.accountBalancesSnapshot);this.balanceReady=true;}
       if(!this.bootstrapped&&'positionSubscription' in f)this.queued.push(f);else this.apply(f);
-    }catch(e){badFrame(f,e);}});
+    }catch(e){badFrame(f,e);}}));
     ws.addEventListener("close",evt=>fail("PolyUS private stream closed"+privateSocketReason(evt)));ws.addEventListener("error",evt=>fail("PolyUS private stream error"+privateSocketReason(evt)));return ws;
   }
   private apply(f:Record<string,unknown>){

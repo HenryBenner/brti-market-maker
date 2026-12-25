@@ -1,3 +1,4 @@
+import {wsReceipt} from '../../core/action-latency.js';
 import { parsePrice,parseQty } from "../../core/fixed-point.js";
 import type { BookSnapshot,Level } from "../../core/types.js";
 import { logThrottled } from "../../core/logger.js";
@@ -44,7 +45,7 @@ export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Rec
     try{onDisconnect(reason);}finally{if(close)ws.close();}
   }
   ws.addEventListener("open",()=>{try{for(const type of ["MARKET_DATA","TRADE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type,marketSlugs:[...subscribed]}}));onOpen();}catch(err){disconnect("PolyUS market subscription error: "+errorMessage(err),true);}});
-  ws.addEventListener("message",evt=>{
+  ws.addEventListener("message",wsReceipt<MessageEvent>("poly_market",evt=>{
     if(disconnected)return;
     try{
       const f=socketJson(evt.data),atMs=Date.now();
@@ -72,7 +73,7 @@ export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Rec
         if(trade)onFrame(f,trade);
       }
     }catch(err){disconnect("PolyUS market frame error: "+errorMessage(err),true);}
-  });
+  }));
   ws.addEventListener("error",()=>disconnect("PolyUS market error",true));ws.addEventListener("close",()=>disconnect("PolyUS market closed"));return ws;
 }
 

@@ -126,3 +126,11 @@ Kalshi: https://docs.kalshi.com/api-reference/orders/create-order-v2 and https:/
 Polymarket US: https://docs.polymarket.us/api-reference/orders/overview and https://docs.polymarket.us/api-reference/websocket/private
 
 Legacy utilities inherited from HenryBenner/polymarket-arbitrage-bot: structured logger and JSONL append/rotation helpers. Legacy trading logic intentionally excluded.
+
+## REST execution latency
+
+Live REST clients share a persistent connection pool, with a rate-limited warmup before each window. Cancel triggers dispatch before fair-value or replacement quote computation when the reserved rate-limit budget allows. Kalshi size decreases use the dedicated decrease endpoint. PolyUS modify remains disabled in the active OMS because it is a cancel-replace operation.
+
+Streaming runs keep current accounting state in memory and batch durable audit writes in a worker every 750 ms (SQLite WAL, NORMAL synchronization). Graceful shutdown drains the queue. Abrupt termination may lose the unflushed tail; exchange state remains authoritative.
+
+Run `npm run audit` to view REST action latency by venue, action and source. The `events` table stores `kind='rest_action_latency'` records with order references and batch size, `t_ws_recv`, `t_send`, `t_ack`, `internal_lag_ms`, `network_lag_ms` and HTTP status. Times are epoch milliseconds with submillisecond precision. Timer-only actions have no fabricated WS receipt time. A quote_tick source uses the latest input, not a direct causal WS trigger. HTTP acknowledgment measures response headers, not private execution confirmation. The p50/p95 values are request-weighted; timeouts without headers are counted separately.

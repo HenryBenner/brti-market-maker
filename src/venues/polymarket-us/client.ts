@@ -1,7 +1,9 @@
 import { PolyAuth } from "./auth.js";
 import { requestJson,configuredBucket,rateLimited,object,string,type RequestPriority } from "../common.js";
+import type {LatencyObserver} from '../../core/action-latency.js';
 export class PolyClient{
   private readonly rate;private blocked=false;
+  private latency?:LatencyObserver;
   readonly auth:PolyAuth;
   constructor(keyId:string,secretKey:string,private readonly fetcher=fetch,private readonly allowWrites=false){
     this.auth=new PolyAuth(keyId,secretKey);
@@ -9,6 +11,7 @@ export class PolyClient{
   }
   async publicGet(path:string){if(!path.startsWith("/v1/"))throw new Error("invalid public path");return rateLimited(this.rate,1,false,this.allowWrites,()=>requestJson(this.fetcher,"https://gateway.polymarket.us"+path,"GET",{}),1000);}
   blockPlacements(){this.blocked=true;}
+  observeLatency(observer:LatencyObserver){this.latency=observer;}
   // Warm the authenticated trading origin, not the separate public gateway.
   warmup(){return this.request('GET','/v1/account/balances');}
   request=async(method:string,path:string,body?:unknown,urgent:RequestPriority=false,cost=1):Promise<unknown>=>{
@@ -16,7 +19,7 @@ export class PolyClient{
     if(method!=="GET"&&!this.allowWrites)throw new Error("Polymarket US writes are disabled");
     return rateLimited(this.rate,cost,urgent,this.allowWrites&&(method==="GET"||!!urgent),()=>{
       if(this.blocked&&method!=="GET"&&!urgent)throw new Error("PolyUS placements blocked by emergency halt");
-      return requestJson(this.fetcher,"https://api.polymarket.us"+path,method,this.auth.headers(method,path),body);
+      return requestJson(this.fetcher,"https://api.polymarket.us"+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'polymarket-us',observe:this.latency}:undefined);
     },1000);
   };
   async positions():Promise<unknown>{
