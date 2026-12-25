@@ -26,7 +26,7 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
         if([...groups.values()].some(g=>g.id===id))throw new Error('duplicate order group ID');
         const executor=new KalshiExecutor(k.request,id,index);groups.set(index,{id,executor});
         if(halted)await executor.emergencyHalt();
-      }catch(e){logThrottled('Kalshi live shard blocked: order group creation failed',String(index),{exchangeIndex:index,reason:String(e)},15000);}
+      }catch(e){logThrottled('Kalshi live shard blocked: order group creation failed',String(index),{venue:'kalshi',exchangeIndex:index,...errorDetails(e)},15000);}
     }
   };
   const compatible=(q:Quote)=>clipMax===undefined||q.qty<=clipMax&&q.contract.minimumQty<=clipMax;
@@ -43,12 +43,15 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
       try{
       if(venue==='kalshi'){
         const rows=array(object(await routing.batchCancel(chunk,priority)).orders).map(object);
-        if(rows.some(r=>r.error)||chunk.some(e=>!rows.some(r=>r.order_id===e.orderId)))throw new Error('incomplete Kalshi cancel response: '+JSON.stringify(rows.filter(r=>r.error).map(r=>({id:r.order_id,error:r.error}))));
+        if(rows.some(r=>r.error)||chunk.some(e=>rows.filter(r=>r.order_id===e.orderId).length!==1)){
+          for(const row of rows.filter(r=>r.error!=null)){const e=object(row.error);log('Kalshi cancel entry failed',{venue,orderId:row.order_id,market:chunk.find(x=>x.orderId===row.order_id)?.marketId,...errorDetails(new HttpError(200,'DELETE','/trade-api/v2/portfolio/events/orders/batched',undefined,typeof e.code==='string'?e.code:undefined,typeof e.details==='string'?e.details:undefined,typeof e.message==='string'?e.message:undefined))});}
+          throw new Error('incomplete Kalshi cancel response');
+        }
       }else{
         const ids=array(object(await pe.cancel(chunk,priority)).canceledOrderIds);
-        if(chunk.some(e=>!ids.includes(e.orderId)))throw new Error('incomplete PolyUS cancel acknowledgement');
+        if(chunk.some(e=>ids.filter(id=>id===e.orderId).length!==1))throw new Error('incomplete PolyUS cancel acknowledgement');
       }
-      }catch(e){failures.push(e);log('Cancel chunk failed',{venue,markets:chunk.map(o=>o.marketId),...errorDetails(e)});}
+      }catch(e){failures.push(e);log('Cancel chunk failed',{venue,orders:chunk.map(o=>({orderId:o.orderId,market:o.marketId})),...errorDetails(e)});}
     }
     if(failures.length)throw new Error(venue+' cancel chunks unconfirmed: '+failures.map(e=>errorDetails(e).message).join('; '),{cause:failures[0]});
   }
@@ -88,7 +91,7 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
             for(const [client,id] of chunkIds)accepted.set(client,id);
             for(const [client,error] of chunkRejected)rejected.set(client,error);
             if(failure)return {...result,failure};
-          }catch(error){return {...result,failure:{error}};}
+          }catch(error){log('Kalshi batch create failed',{venue,markets:chunk.map(q=>q.contract.marketId),...errorDetails(error)});return {...result,failure:{error}};}
         }
         return result;
       }
@@ -97,26 +100,31 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
     cancelBatch:(venue,orders)=>cancelEntries(venue,orders.map(o=>({orderId:o.venueOrderId!,marketId:o.contract.marketId})),halted?'emergency':true),
     decrease:(order,remaining)=>routing.decrease(order,remaining),
     async place(q:Quote){check(q);if(q.contract.venue==='kalshi')return string(object(await executor(q).create(q)).order_id);const ids=array(object(await pe.create([q])).createdOrderIds);if(ids.length!==1)throw new Error('ambiguous PolyUS order response');return string(ids[0]);},
-    cancel(venue:Venue,id:string,market:string){return venue==='kalshi'?routing.cancel(id,market,halted?'emergency':true):pe.cancel([{orderId:id,marketId:market}],halted?'emergency':true);},
+    cancel(venue:Venue,id:string,market:string){return venue==='kalshi'?routing.cancel(id,market,halted?'emergency':true):cancelEntries(venue,[{orderId:id,marketId:market}],halted?'emergency':true);},
     inspect:(venue,id)=>orderStatus(k,p,venue,id,halted?'emergency':true),accounts,
     async reconcileCreate(orders){
       const matched=new Map<string,OrderObservation>(),byMarket=new Map<string,typeof orders[number][]>();
       for(const o of orders){const key=o.contract.venue+':'+o.contract.marketId,xs=byMarket.get(key)??[];xs.push(o);byMarket.set(key,xs);}
-      await Promise.all([...byMarket.values()].map(async xs=>{
+      const batches=[...byMarket.values()];
+      const results=await Promise.allSettled(batches.map(async xs=>{
         const first=xs[0],market=first.contract.marketId;
         if(first.contract.venue==='kalshi'){
           const recent=await kalshiRecentOrders(k,market,Math.min(...xs.map(x=>x.createdMs??x.updatedMs)));
-          for(const o of xs){const found=recent.filter(r=>r.clientId===o.clientId&&r.marketId===market);if(found.length===1)matched.set(o.clientId,found[0]);}
+          for(const o of xs){const found=recent.filter(r=>r.clientId===o.clientId&&r.marketId===market);if(found.length===1)matched.set(o.clientId,found[0]);else if(found.length>1)log('Ambiguous create duplicate identity',{venue:first.contract.venue,market,clientId:o.clientId,orderIds:found.map(x=>x.id)});}
         }else{
           // No clientOrderId in V1 CreateOrderParams or Order. Do not infer identity or absence from a lookalike.
           const [open,tradeCount]=await Promise.all([polyOpenOrders(p,'emergency',market),polyRecentTradeCount(p,market)]);
-          logThrottled('PolyUS ambiguous create REST reconciliation',market,{market,openOrders:open.length,recentTrades:tradeCount},1000);
+          logThrottled('PolyUS ambiguous create REST reconciliation',market,{venue:first.contract.venue,market,openOrders:open.length,recentTrades:tradeCount},1000);
           for(const o of xs)if(o.venueOrderId){
-            const found=open.find(r=>r.id===o.venueOrderId)??await orderStatus(k,p,'polymarket-us',o.venueOrderId,'emergency');
-            if(found.marketId===market&&found.id===o.venueOrderId)matched.set(o.clientId,{...found,clientId:o.clientId});
+            try{const found=open.find(r=>r.id===o.venueOrderId)??await orderStatus(k,p,'polymarket-us',o.venueOrderId,'emergency');
+              if(found.marketId!==market||found.id!==o.venueOrderId)throw new Error('create reconciliation identity mismatch');
+              matched.set(o.clientId,{...found,clientId:o.clientId});
+            }catch(e){log('Ambiguous create order read failed',{venue:first.contract.venue,market,orderId:o.venueOrderId,clientId:o.clientId,...errorDetails(e)});}
           }
         }
       }));
+      // One market's failed read must not discard independently verified IDs from another.
+      results.forEach((r,i)=>{if(r.status==='rejected'){const xs=batches[i];log('Ambiguous create market read failed',{venue:xs[0].contract.venue,market:xs[0].contract.marketId,clientIds:xs.map(o=>o.clientId),...errorDetails(r.reason)});}});
       return matched;
     },
     async emergency(){
@@ -126,16 +134,26 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
       const keys=new Set(managed().map(c=>c.venue+':'+c.marketId));
       const cleanup=async(venue:Venue)=>{
         const snapshot=async()=> (await (venue==='kalshi'?kalshiOpenOrders(k,'emergency'):polyOpenOrders(p,'emergency'))).filter(o=>keys.has(venue+':'+o.marketId));
-        const orders=await snapshot();
-        try{await cancelEntries(venue,orders.map(o=>({orderId:o.id,marketId:o.marketId})),'emergency');}
-        catch(e){log('Emergency cancel request unconfirmed; verifying open orders',{venue,...errorDetails(e)});}
+        const attempted=new Set<string>();
+        const cancelNew=async(orders:OrderObservation[])=>{
+          const entries=orders.filter(o=>!attempted.has(o.id)).map(o=>({orderId:o.id,marketId:o.marketId}));
+          for(const e of entries)attempted.add(e.orderId);
+          if(!entries.length)return;
+          try{await cancelEntries(venue,entries,'emergency');}
+          catch(e){log('Emergency cancel request unconfirmed; verifying open orders',{venue,orders:entries,...errorDetails(e)});}
+        };
+        let initial:OrderObservation[]|undefined,lastError:unknown;
+        for(let i=0;i<4;i++){if(i)await sleepMs(300);try{initial=await snapshot();break;}catch(e){lastError=e;log('Emergency initial open-order read failed',{venue,attempt:i+1,...errorDetails(e)});}}
+        if(!initial)throw lastError;
+        await cancelNew(initial);
         // Cancel acknowledgements are not final. Wait for the authoritative open-order view.
-        let lastError:unknown;
         for(let i=0;i<4;i++){
           if(i)await sleepMs(300);
           try{
             const remaining=await snapshot();if(!remaining.length)return;
             lastError=new Error(venue+' emergency cleanup still has open orders: '+remaining.map(o=>o.id+'@'+o.marketId).join(', '));
+            // An order can appear after the first list read. Pull newly visible IDs once.
+            await cancelNew(remaining);
           }catch(e){lastError=e;log('Emergency open-order confirmation read failed',{venue,attempt:i+1,...errorDetails(e)});}
         }
         throw lastError;

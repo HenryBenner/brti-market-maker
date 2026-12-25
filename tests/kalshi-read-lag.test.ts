@@ -56,7 +56,7 @@ test(venue+' code-only not_found is deferred; an explicit non-404 status takes p
 });
 }
 for(const [venue,age,error] of [
-  ['kalshi',5000,missing()],['kalshi',5400,missing()],
+  ['kalshi',5000,missing()],['kalshi',5400,missing()],['kalshi',-1,missing()],['kalshi',NaN,missing()],
   ['polymarket-us',5000,missing('polymarket-us')],['polymarket-us',5400,missing('polymarket-us')],
   ['polymarket-us',-1,missing('polymarket-us')],['polymarket-us',NaN,missing('polymarket-us')],
   ['polymarket-us',400,new HttpError(500,'GET','/v1/order/oid')],['polymarket-us',400,new HttpError(429,'GET','/v1/order/oid')],
@@ -104,3 +104,22 @@ test('404 from the account snapshot is not covered by the order inspection grace
   h.transport.accounts=async()=>{throw missing();};
   assert.equal(await h.manager.reconcile(),false);await h.manager.waitEmergency();assert(h.manager.halted);
 });
+for(const venue of ['kalshi','polymarket-us'] as const){
+  test(venue+' concurrent cancel 404 and fresh order-status 404 retain reservation until reconciliation',async t=>{
+    const h=harness(venue);t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.manager.onOrder(h.obs);h.age(400);
+    const reserved=h.manager.capital.available(venue);h.transport.cancel=async()=>{throw new HttpError(404,'DELETE','/cancel',undefined,'not_found');};
+    await h.manager.quote([],()=>true);assert(!h.manager.halted);assert.equal(h.manager.registry.get(h.q.clientId)?.status,'CANCEL_PENDING');assert.equal(h.manager.capital.available(venue),reserved);
+    assert.equal(await h.manager.reconcile(),false);h.age(5400);h.error(undefined);h.obs.status='CANCELED';h.obs.remaining=qty(0);
+    assert.equal(await h.manager.reconcile(),true);assert(h.manager.capital.available(venue)>reserved);assert.equal(h.counts().emergencies,0);
+  });
+  test(venue+' late private terminal confirmation supersedes a cancel verification 404',async t=>{
+    const h=harness(venue);t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.manager.onOrder(h.obs);h.age(5400);
+    h.transport.cancel=async()=>{throw new HttpError(404,'DELETE','/cancel',undefined,'not_found');};
+    h.transport.inspect=async()=>{h.manager.onOrder({...h.obs,status:'CANCELED',remaining:qty(0)});throw missing(venue);};
+    await h.manager.quote([],()=>true);assert(!h.manager.halted);assert.equal(h.manager.registry.get(h.q.clientId)?.status,'CANCELED');assert.equal(h.counts().emergencies,0);
+  });
+  test(venue+' ambiguous cancel with a fresh 404 verification still fails closed',async t=>{
+    const h=harness(venue);t.after(()=>h.ledger.close());await h.manager.quote([h.q],()=>true);h.manager.onOrder(h.obs);h.age(400);
+    h.transport.cancel=async()=>{throw new HttpError(500,'DELETE','/cancel');};await h.manager.quote([],()=>true);await h.manager.waitEmergency();assert(h.manager.halted);assert.match(h.manager.reason!,/unable to verify cancellation/);
+  });
+}

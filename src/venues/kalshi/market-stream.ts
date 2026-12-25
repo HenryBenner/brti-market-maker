@@ -1,7 +1,8 @@
-import { parsePrice,parseQty,qty,complement,decimalInt,type PriceInt,type QtyInt } from "../../core/fixed-point.js";
+import { parsePrice,parseQty,qty,complement,type PriceInt,type QtyInt } from "../../core/fixed-point.js";
 import type { BookSnapshot,Level,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { KalshiAuth } from "./auth.js";
+import {privateQty,privatePrice,privateMoney,privateId,privateFlag,privateErrorMessage,privateSocketReason,privateSubscriptionError,reportPrivateFrameError} from "../private-schema.js";
 function levels(raw:unknown):Map<PriceInt,QtyInt>{
   const result=new Map<PriceInt,QtyInt>();for(const item of array(raw??[])){const [p,q]=array(item);const size=parseQty(string(q));if(size<0)throw new Error("negative book size");if(size>0)result.set(parsePrice(string(p)),size);}return result;
 }
@@ -18,9 +19,9 @@ export function parseKalshiFill(raw:unknown):FillEvent|undefined{
   const f=object(raw);if(f.type!=="fill")return;
   const m=object(f.msg),side=m.book_side;
   if(side!=="bid"&&side!=="ask")throw new Error("unknown Kalshi fill side");
-  const atMs=Number(m.ts_ms),size=parseQty(string(m.count_fp));
-  if(!Number.isSafeInteger(atMs)||size<=0)throw new Error("invalid Kalshi fill");
-  return {venue:"kalshi",marketId:string(m.market_ticker),orderId:string(m.order_id),fillId:string(m.trade_id),side:side==="bid"?"BID":"ASK",price:parsePrice(string(m.yes_price_dollars)),qty:size,fee:BigInt(decimalInt(string(m.fee_cost),6)),atMs,...(typeof m.is_taker==='boolean'?{maker:!m.is_taker}:{})};
+  const time=m.ts_ms??m.ts,atMs=(typeof time==='number'||typeof time==='string'&&/^\d+$/.test(time))?Number(time)*(m.ts_ms==null?1000:1):NaN,size=privateQty(m.count_fp,'Kalshi count_fp'),taker=privateFlag(m.is_taker,'Kalshi is_taker');
+  if(!Number.isSafeInteger(atMs)||atMs<0||size<=0)throw new Error("invalid Kalshi fill");
+  return {venue:"kalshi",marketId:privateId(m.market_ticker??m.ticker,'Kalshi market_ticker'),orderId:privateId(m.order_id,'Kalshi order_id'),fillId:privateId(m.trade_id,'Kalshi trade_id'),side:side==="bid"?"BID":"ASK",price:privatePrice(m.yes_price_dollars,'Kalshi yes_price_dollars'),qty:size,fee:privateMoney(m.fee_cost,'Kalshi fee_cost'),atMs,maker:taker===undefined?undefined:!taker};
 }
 export class KalshiBooks {
   private books=new Map<string,{yes:Map<PriceInt,QtyInt>;no:Map<PriceInt,QtyInt>}>();
@@ -45,8 +46,10 @@ export class KalshiBooks {
 }
 export function openKalshiStream(url:string,auth:KalshiAuth,tickers:string[],onFrame:(frame:Record<string,unknown>)=>void,onDisconnect:(reason:string)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket,includePrivate=true){
   const ws=factory(url,auth.headers("GET",new URL(url).pathname));
-  ws.addEventListener("open",()=>{if(tickers.length)ws.send(JSON.stringify({id:1,cmd:"subscribe",params:{channels:["orderbook_delta","trade"],market_tickers:tickers}}));if(includePrivate)ws.send(JSON.stringify({id:2,cmd:"subscribe",params:{channels:["fill","user_orders","market_positions","market_lifecycle_v2","order_group_updates"]}}));onOpen();});
-  ws.addEventListener("message",evt=>{try{const frame=socketJson(evt.data);if(frame.type==="error")throw new Error("exchange subscription error");onFrame(frame);}catch{onDisconnect("Kalshi stream parse/subscription failure");ws.close();}});
-  ws.addEventListener("error",()=>onDisconnect("Kalshi stream error"));ws.addEventListener("close",()=>onDisconnect("Kalshi stream closed"));return ws;
+  let failed=false;
+  const fail=(reason:string)=>{if(failed)return;failed=true;onDisconnect(reason);ws.close();};
+  ws.addEventListener("open",()=>{try{if(failed)return;if(tickers.length)ws.send(JSON.stringify({id:1,cmd:"subscribe",params:{channels:["orderbook_delta","trade"],market_tickers:tickers}}));if(includePrivate)ws.send(JSON.stringify({id:2,cmd:"subscribe",params:{channels:["fill","user_orders","market_positions","market_lifecycle_v2","order_group_updates"]}}));onOpen();}catch(e){fail('Kalshi subscription failed: '+privateErrorMessage(e));}});
+  ws.addEventListener("message",evt=>{let frame:Record<string,unknown>|undefined;try{if(failed)return;frame=socketJson(evt.data);if(frame.type==="error")throw privateSubscriptionError('exchange subscription error',frame.msg);if(includePrivate&&(typeof frame.type!=='string'||!frame.type))throw new Error('missing Kalshi frame type');onFrame(frame);}catch(e){const reason=includePrivate?reportPrivateFrameError('kalshi',frame,e):privateErrorMessage(e);fail("Kalshi stream parse/subscription failure: "+reason);}});
+  ws.addEventListener("error",evt=>fail("Kalshi stream error"+privateSocketReason(evt)));ws.addEventListener("close",evt=>fail("Kalshi stream closed"+privateSocketReason(evt)));return ws;
 }
 

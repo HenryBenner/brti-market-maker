@@ -5,7 +5,7 @@ import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
 import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
-import {errorDetails,readContext,transientReadError,type HttpError} from '../venues/common.js';
+import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,type HttpError} from '../venues/common.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 
 export interface BatchPlacementResult {
@@ -66,6 +66,11 @@ export class LiveManager{
   private beforeCutoff(q:Quote){const lead=(q.contract.venue==='polymarket-us'?this.paperPolyQuoteCancelLeadMs:undefined)??this.transport.paperQuoteCancelLeadMs??0;return this.now()<q.contract.windowEndMs-15000-lead;}
   private key(venue:Venue,id:string){return venue+':'+id;}
   private inspectOrder(o:OrderState){return readContext({venue:o.contract.venue,market:o.contract.marketId,operation:'order-status'},()=>this.transport.inspect(o.contract.venue,o.venueOrderId!));}
+  private deferOrderRead(o:OrderState,e:unknown){
+    const ageMs=typeof o.createdMs==='number'&&Number.isFinite(o.createdMs)?this.now()-o.createdMs:NaN;
+    if(!freshOrderStatusNotFound(o.contract.venue,ageMs,e))return false;
+    this.report('Deferring order-status 404 during async read lag '+JSON.stringify({...errorDetails(e),venue:o.contract.venue,orderId:o.venueOrderId,market:o.contract.marketId,ageMs}));return true;
+  }
   private deferMaintenanceRead(e:unknown){return this.maintenancePending()&&transientReadError(e);}
   onFill(f:FillEvent){
     const seen=this.key(f.venue,f.fillId);if(this.seen.has(seen))return;
@@ -82,7 +87,7 @@ export class LiveManager{
       if(f.venue==='polymarket-us'&&f.fee>0n&&f.maker!==true){this.report('PolyUS positive execution fee: liquidity='+String(f.maker)+' fee_micros='+f.fee);this.ledger.record('poly-fee:'+f.fillId,'unexpected_execution_fee',this.now(),{orderId:f.orderId,fee:f.fee,maker:f.maker});}
       if((o.side==='BID'&&f.price>o.price)||(o.side==='ASK'&&f.price<o.price)||f.maker===false)this.halt('unexpected non-maker or adverse execution');
       const k=this.key(f.venue,f.orderId),pending=this.ahead.get(k);if(pending)this.onOrder(pending.obs);
-    }catch(e){this.halt(e instanceof Error?e.message:'fill reconciliation failed');}
+    }catch(e){const detail=errorDetails(e);this.report('Private fill reconciliation failed '+JSON.stringify({venue:f.venue,market:f.marketId,orderId:f.orderId,fillId:f.fillId,...detail}));this.halt(detail.message);}
   }
   onOrder(obs:OrderObservation){
     try{
@@ -98,7 +103,7 @@ export class LiveManager{
       if(obs.marketId!==o.contract.marketId||obs.clientId!==undefined&&obs.clientId!==o.clientId||obs.filled<0||obs.remaining<0||obs.filled>o.qty||obs.filled+obs.remaining>o.qty)throw new Error('order observation mismatch');
       // An exchange can publish the canceled ID after a definitive post-only rejection.
       // Contradictory activity must halt immediately, not be hidden by the terminal-state shortcut.
-      if(obs.venue==='kalshi'&&(this.postOnlyRejected.has(o.clientId)||o.status==='REJECTED')){
+      if(this.postOnlyRejected.has(o.clientId)||o.status==='REJECTED'){
         if(obs.filled!==0||!['CANCELED','REJECTED'].includes(obs.status))throw new Error('unexpected order state after rejection: '+obs.status);
         return;
       }
@@ -115,7 +120,7 @@ export class LiveManager{
       if(terminal){this.registry.transition(o.clientId,obs.status,this.now());this.capital.release(o.clientId);this.cancelSent.delete(o.clientId);this.reducing.delete(o.clientId);return;}
       if(o.status==='CANCEL_PENDING'||obs.status==='PENDING'||(o.status==='PARTIAL'&&obs.status==='RESTING'))return;
       this.registry.transition(o.clientId,obs.status,this.now());
-    }catch(e){this.halt(e instanceof Error?e.message:'order reconciliation failed');}
+    }catch(e){const detail=errorDetails(e);this.report('Order reconciliation failed '+JSON.stringify({venue:obs.venue,market:obs.marketId,orderId:obs.id,orderStatus:obs.status,...detail}));this.halt(detail.message);}
   }
   private rejectPostOnly(q:Quote,e:HttpError){
     const o=this.registry.get(q.clientId)!;
@@ -160,7 +165,8 @@ export class LiveManager{
       // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
       this.halt('ambiguous order placement: no automatic retry');
       try{
-        const recovered=await this.transport.reconcileCreate?.(quotes.map(q=>this.registry.get(q.clientId)!));
+        const pending=quotes.map(q=>this.registry.get(q.clientId)!).filter(o=>!isTerminal(o));
+        const recovered=pending.length?await this.transport.reconcileCreate?.(pending):undefined;
         for(const q of quotes){
           const obs=recovered?.get(q.clientId);if(!obs)continue;
           if(obs.venue!==venue||obs.marketId!==q.contract.marketId||obs.clientId!==q.clientId)throw new Error('create reconciliation identity mismatch');
@@ -168,10 +174,12 @@ export class LiveManager{
           const k=this.key(venue,obs.id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
           const earlier=this.unknownObs.get(k);this.unknownObs.delete(k);if(earlier)this.onOrder(earlier);this.onOrder(obs);
         }
+      }catch(e){this.report('Ambiguous create reconciliation unconfirmed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));}
+      finally{
         await this.cancelMany(quotes.map(q=>this.registry.get(q.clientId)!));
         const matched=quotes.filter(q=>{const o=this.registry.get(q.clientId)!;return isTerminal(o)||!!o.venueOrderId;}).length;
-        this.report('Ambiguous create reconciliation matched '+matched+'/'+quotes.length+'; '+(quotes.length-matched)+' unmatched slots remain locked');
-      }catch(e){this.report('Ambiguous create reconciliation unconfirmed: '+String(e));}
+        this.report('Ambiguous create reconciliation matched '+matched+'/'+quotes.length+'; '+(quotes.length-matched)+' unmatched slots remain locked '+JSON.stringify({venue,terminal:quotes.filter(q=>isTerminal(this.registry.get(q.clientId)!)).length}));
+      }
     }finally{this.placing.delete(venue);}
   }
   private async cancelMany(orders:readonly OrderState[]){
@@ -185,26 +193,36 @@ export class LiveManager{
     for(const [venue,xs] of groups)for(let i=0;i<xs.length;i+=this.transport.cancelBatch?20:1){
       const chunk=xs.slice(i,i+(this.transport.cancelBatch?20:1));
       const task=(async()=>{
-        let acknowledged=false;
-        try{if(this.transport.cancelBatch&&chunk.length>1)await this.transport.cancelBatch(venue,chunk);else await this.transport.cancel(venue,chunk[0].venueOrderId!,chunk[0].contract.marketId);acknowledged=true;}catch(e){this.report('Cancel acknowledgement failed; checking authoritative state '+JSON.stringify({venue,markets:chunk.map(o=>o.contract.marketId),...errorDetails(e)}));}
+        let acknowledged=false,cancelError:unknown;
+        try{if(this.transport.cancelBatch&&chunk.length>1)await this.transport.cancelBatch(venue,chunk);else await this.transport.cancel(venue,chunk[0].venueOrderId!,chunk[0].contract.marketId);acknowledged=true;}catch(e){cancelError=e;this.report('Cancel acknowledgement failed; checking authoritative state '+JSON.stringify({venue,orders:chunk.map(o=>({orderId:o.venueOrderId,market:o.contract.marketId})),...errorDetails(e)}));}
         for(const o of chunk)if(this.registry.get(o.clientId)?.status==='CANCEL_PENDING')this.cancelSent.set(o.clientId,this.now());
-        if(!acknowledged||!this.transport.deferCancelConfirmation)await Promise.all(chunk.map(async o=>{try{if(!isTerminal(this.registry.get(o.clientId)!))this.onOrder(await this.inspectOrder(o));}catch(e){this.report('Cancel verification failed '+JSON.stringify(errorDetails(e)));if(!this.deferMaintenanceRead(e))this.halt('unable to verify cancellation: '+errorDetails(e).message);}}));
+        if(!acknowledged||!this.transport.deferCancelConfirmation)await Promise.all(chunk.map(async o=>{try{if(!isTerminal(this.registry.get(o.clientId)!))this.onOrder(await this.inspectOrder(o));}catch(e){
+          const detail=errorDetails(e);this.report('Cancel verification failed '+JSON.stringify({...detail,venue,orderId:o.venueOrderId,market:o.contract.marketId}));
+          // A private terminal confirmation that raced the REST read is authoritative.
+          if(isNotFound(e)&&isTerminal(this.registry.get(o.clientId)!))return;
+          // Only definitive single-order not_found + a fresh not_found read can wait for
+          // the normal reconciliation tick. No release; the 7s cancellation deadline remains.
+          if(chunk.length===1&&this.transport.deferCancelConfirmation&&isNotFound(cancelError)&&this.deferOrderRead(o,e))return;
+          if(!this.deferMaintenanceRead(e))this.halt('unable to verify cancellation: '+detail.message);
+        }}));
       })().finally(()=>{for(const o of chunk)this.cancelling.delete(o.clientId);});
       for(const o of chunk)this.cancelling.set(o.clientId,task);waiting.push(task);
     }
-    await Promise.allSettled(waiting);
+    const results=await Promise.allSettled(waiting);for(const r of results)if(r.status==='rejected'){const detail=errorDetails(r.reason);this.report('Cancellation task failed '+JSON.stringify(detail));this.halt('cancellation task failed: '+detail.message);}
   }
   async cancelAll(reason='quote pause',report=true){this.sideEpoch.BID++;this.sideEpoch.ASK++;if(report)this.report(reason);await this.cancelMany(this.registry.active);}
   async cancelSide(side:Side,reason='toxic flow'){this.sideEpoch[side]++;await this.cancelMany(this.registry.active.filter(o=>o.side===side));this.report(reason);}
   private async decrease(o:OrderState,target:QtyInt){
     if(!this.transport.decrease||this.reducing.has(o.clientId))return;
     this.reducing.set(o.clientId,{target,since:this.now()});
-    try{await this.transport.decrease(o,target);}catch{this.halt('ambiguous order reduction: no automatic retry');}
+    try{await this.transport.decrease(o,target);}catch(e){this.report('Order reduction failed '+JSON.stringify({venue:o.contract.venue,market:o.contract.marketId,orderId:o.venueOrderId,target,...errorDetails(e)}));this.halt('ambiguous order reduction: no automatic retry');}
   }
   halt(reason:string){
     if(this.failure)return;this.failure=reason;this.ledger.record('halt:'+this.now(),'halt',this.now(),{reason});this.report('HALTED: '+reason);
-    const tasks=this.transport.readyForQuote?[this.transport.emergency(),this.cancelAll('emergency cancellation')]:[this.cancelAll('emergency cancellation'),this.transport.emergency()];
-    this.cancellation=Promise.allSettled(tasks).then(results=>{if(results.some(r=>r.status==='rejected'))this.report('Emergency cancellation unconfirmed; check exchange manually');});
+    const cancel={name:'local registry cancels',run:()=>this.cancelAll('emergency cancellation')},emergency={name:'venue emergency cleanup',run:()=>this.transport.emergency()};
+    const tasks=this.transport.readyForQuote?[emergency,cancel]:[cancel,emergency];
+    const promises=tasks.map(t=>{try{return t.run();}catch(e){return Promise.reject(e);}});
+    this.cancellation=Promise.allSettled(promises).then(results=>{results.forEach((r,i)=>{if(r.status==='rejected')this.report('Emergency cancellation unconfirmed; check exchange manually '+JSON.stringify({task:tasks[i].name,...errorDetails(r.reason)}));});});
   }
   async waitEmergency(){await this.cancellation;}
   async quote(wanted:readonly Quote[],ready:(q?:Quote)=>boolean){
@@ -234,7 +252,7 @@ export class LiveManager{
           await this.placeMany(chunk,ready);
         }
       }));
-    }catch(e){this.halt(e instanceof Error?e.message:'quote invariant failed');}finally{this.busy=false;}
+    }catch(e){const detail=errorDetails(e);this.report('Quote invariant failed '+JSON.stringify(detail));this.halt(detail.message);}finally{this.busy=false;}
   }
   async reconcile(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>){
     if(!this.armed)return false;
@@ -246,13 +264,10 @@ export class LiveManager{
         let observation:OrderObservation;
         try{observation=await this.inspectOrder(o);}
         catch(e){
-          const detail=errorDetails(e),ageMs=o.createdMs===undefined?NaN:this.now()-o.createdMs;
           // Fresh Kalshi and PolyUS order-status reads can lag. Never infer cancellation or absence,
           // and never let a not_found code override a different explicit HTTP status.
-          const notFound=detail.status===404||(detail.status===undefined&&detail.code==='not_found');
-          if((o.contract.venue!=='kalshi'&&o.contract.venue!=='polymarket-us')||!(ageMs>=0&&ageMs<5000)||!notFound)throw e;
+          if(!this.deferOrderRead(o,e))throw e;
           deferred.add(key);
-          this.report('Deferring order-status 404 during async read lag '+JSON.stringify({...detail,venue:o.contract.venue,orderId:o.venueOrderId,market:o.contract.marketId,ageMs}));
           return;
         }
         this.onOrder(observation);

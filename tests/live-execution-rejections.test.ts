@@ -80,6 +80,13 @@ test('ambiguous reconciliation counts WS terminal observations even when REST re
   await h.manager.quote([h.q],()=>true);await h.manager.waitEmergency();
   assert(h.manager.halted);assert(h.messages.some(s=>s.includes('matched 1/1; 0 unmatched slots')));
 });
+test('ambiguous reconciliation reports terminal WS state even if REST reconciliation throws',async t=>{
+  const h=harness();t.after(()=>h.ledger.close());h.transport.place=async()=>{throw new Error('timeout');};
+  h.transport.reconcileCreate=async()=>{h.manager.onOrder(rejected(h.q));throw new HttpError(404,'GET','/order',undefined,'not_found');};
+  await h.manager.quote([h.q],()=>true);await h.manager.waitEmergency();assert(h.manager.halted);
+  assert(h.messages.some(s=>s.includes('Ambiguous create reconciliation unconfirmed')&&s.includes('"status":404')));
+  assert(h.messages.some(s=>s.includes('matched 1/1; 0 unmatched slots')&&s.includes('"terminal":1')));
+});
 const now=Date.now();
 const kContract=contract('kalshi',{windowEndMs:now+120000,exchangeIndex:3});
 const pContract=contract('polymarket-us',{windowEndMs:now+120000,marketId:'poly-test'});
@@ -146,6 +153,21 @@ test('emergency logs per-shard and venue failures and still fails closed after f
   assert(lines.some(s=>s.includes('Kalshi shard 3 group g3')&&s.includes('"status":503')&&s.includes('trigger offline')));
   assert(lines.some(s=>s.includes('polymarket-us emergency cleanup')&&s.includes('still-open')));
   assert(lines.some(s=>s.includes('Cancel chunk failed')&&s.includes('"status":429')&&s.includes('cancel throttled')));
+});
+test('cross-venue emergency cancellation 404s are verified by fresh open-order reads, including late visibility',async t=>{
+  const logs=t.mock.method(console,'log',()=>{});let kReads=0,pReads=0,kCancels=0,pCancels=0;
+  const k=kClient(async(method,path)=>{
+    if(path.endsWith('/create'))return {order_group_id:'g3',exchange_index:3};if(method==='PUT')return {};
+    if(method==='DELETE'){kCancels++;throw new HttpError(404,method,path,undefined,'not_found');}
+    kReads++;return {orders:kReads===1?[{order_id:'k-stale',ticker:kContract.marketId,status:'resting',fill_count_fp:'0.00',remaining_count_fp:'1.00'}]:[],cursor:''};
+  });
+  const p=pClient(async(method,path)=>{
+    if(method==='POST'){pCancels++;throw new HttpError(404,method,path,undefined,'not_found');}
+    pReads++;return {orders:pReads===2?[{id:'p-late',marketSlug:pContract.marketId,state:'ORDER_STATE_NEW',cumQuantity:0,leavesQuantity:1}]:[]};
+  });
+  const transport=await createLiveTransport(k,p,()=>true,10,()=>[kContract,pContract]);await transport.emergency();
+  assert.equal(kCancels,1);assert.equal(pCancels,1);assert.equal(kReads,2);assert.equal(pReads,3);
+  const lines=logs.mock.calls.map(c=>c.arguments.join(' ')).join('\n');assert(lines.includes('k-stale'));assert(lines.includes('p-late'));assert(lines.includes('"status":404'));
 });
 test('Kalshi batch success status must be HTTP 201 before per-row outcomes are trusted',async()=>{
   const data={orders:[goodRow,{client_order_id:'ask',error:cross}]};

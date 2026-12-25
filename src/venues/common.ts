@@ -53,12 +53,27 @@ export class VenueReadError extends Error{
   constructor(readonly context:ReadContext,cause:unknown){super(cause instanceof Error?cause.message:String(cause),{cause});}
 }
 export async function readContext<T>(context:ReadContext,fn:()=>Promise<T>):Promise<T>{try{return await fn();}catch(e){throw new VenueReadError(context,e);}}
+/** Diagnostics must never include credential-bearing headers or URL query parameters. */
+export function redactDiagnosticText(value:string){
+  return value.replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g,'[redacted]')
+    .replace(/\b(Bearer|Basic)\s+\S+/gi,'$1 [redacted]')
+    .replace(/((?:authorization|(?:x-pm-|kalshi-)?(?:api[_ -]?key|access[_ -]?key|access[_ -]?signature|signature)|secret(?:[_ -]?key)?|password|token)\s*["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,'$1[redacted]')
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]+/gi,'$1?[redacted]').slice(0,2048);
+}
 export function errorDetails(error:unknown){
   const outer=error instanceof VenueReadError?error.context:undefined;
   const chain:unknown[]=[];let e=error;
   while(e!==undefined&&e!==null&&!chain.includes(e)&&chain.length<8){chain.push(e);e=typeof e==='object'?(e as {cause?:unknown}).cause:undefined;}
   const field=(key:string)=>chain.map(x=>x!==null&&typeof x==='object'?(x as Record<string,unknown>)[key]:undefined).find(v=>typeof v==='string'||typeof v==='number');
-  return {...outer,message:error instanceof Error?error.message:String(error),status:field('status'),code:field('code'),details:field('details'),serverMessage:field('serverMessage'),cause:chain.length>1?String(chain.at(-1)):undefined,path:field('path')};
+  const safe=(key:string)=>{const v=field(key);return typeof v==='string'?redactDiagnosticText(v):v;};
+  const path=field('path');
+  return {...outer,message:redactDiagnosticText(error instanceof Error?error.message:String(error)),status:field('status'),code:safe('code'),details:safe('details'),serverMessage:safe('serverMessage'),cause:chain.length>1?redactDiagnosticText(String(chain.at(-1))):undefined,path:typeof path==='string'?path.split('?')[0]:path};
+}
+/** A missing status code must never override an explicit non-404 HTTP response. */
+export function isNotFound(error:unknown){const d=errorDetails(error);return d.status===404||(d.status===undefined&&d.code==='not_found');}
+/** This policy is for order-status reads only, on either supported venue. */
+export function freshOrderStatusNotFound(venue:ReadContext['venue'],ageMs:number,error:unknown){
+  return (venue==='kalshi'||venue==='polymarket-us')&&Number.isFinite(ageMs)&&ageMs>=0&&ageMs<5000&&isNotFound(error);
 }
 export function transientReadError(e:unknown){
   if(!(e instanceof VenueReadError))return false;
