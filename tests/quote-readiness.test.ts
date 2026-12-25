@@ -1,3 +1,4 @@
+import {MarketSequenceRecovery} from '../src/app/market-sequence-recovery.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {runtimeQuoteBlocks,type RuntimeQuoteState} from '../src/app/quote-readiness.js';
@@ -44,4 +45,13 @@ test('planner diagnostics identify stale and missing individual feeds and books'
   d=p.diagnostics(27000,contracts,p.calculate(27000,contracts));
   assert(d.reasons.includes('stale constituent feeds: kraken'));
   assert.equal(d.oracle.krakenL2AgeMs,2000);assert.equal(d.oracle.coinbaseL2AgeMs,0);
+});
+
+test('market sequence recovery blocks quotes until new books and a clean post-gap reconciliation',()=>{
+  const recovery=new MarketSequenceRecovery();recovery.invalidate(1000);const previous=recovery.generation;
+  assert.equal(recovery.fromMs,1000);assert(runtimeQuoteBlocks({...good,marketSequenceRecovery:recovery.pending}).length);
+  assert(!recovery.confirm(previous,false,true));assert(!recovery.confirm(previous,true,false));
+  recovery.invalidate(2000);assert(!recovery.confirm(previous,true,true));
+  assert(recovery.confirm(recovery.generation,true,true));assert.deepEqual(runtimeQuoteBlocks({...good,marketSequenceRecovery:recovery.pending}),[]);
+  assert(runtimeQuoteBlocks({...good,managerHalted:true,marketSequenceRecovery:recovery.pending}).length);
 });

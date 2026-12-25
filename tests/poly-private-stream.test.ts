@@ -181,3 +181,10 @@ for(const [label,update,reason] of [
 test('PolyUS malformed WS balance envelope fails closed with actual reason',async()=>{
   const h=await readyHarness();h.ws.frame({accountBalancesSnapshot:null});assert(!h.stream.ready);assert.match(h.reasons[0],/expected object/);
 });
+
+test('private sequence gap fails closed before applying the missing-execution successor',async()=>{
+  let applied=0;const h=harness(()=>applied++),ws=h.connect();
+  h.positions[0].resolve({positions:{},eof:true});h.balances[0].resolve(usd);await setImmediate();
+  ws.frame({...orders(),epoch:'private-a',seq:10});assert(h.stream.ready);const count=applied;
+  ws.frame({...orders(),epoch:'private-a',seq:12});assert.equal(h.stream.ready,false);assert.equal(applied,count);assert.match(h.reasons[0],/private frame error: sequence gap/);
+});

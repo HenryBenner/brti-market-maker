@@ -3,7 +3,7 @@ export interface RuntimeQuoteState{
   stopping:boolean;managerHalted:boolean;haltReason?:string;guardHalted:boolean;
   adverseSelectionCooldownUntil?:number;
   kalshiGroupBlockedUntil?:number;
-  marketFailure:boolean;marketFailureReason?:string;feedFailure:boolean;feedFailureReason?:string;
+  marketFailure:boolean;marketFailureReason?:string;marketSequenceRecovery?:boolean;feedFailure:boolean;feedFailureReason?:string;
   privateReady:boolean;live:boolean;discoveryAgeMs:number;accountAgeMs:number;maintenance:boolean;kalshiMaintenance?:boolean;maintenanceRecovery?:boolean;kalshiStatusUnknown?:boolean;
 }
 export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
@@ -13,6 +13,7 @@ export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
   if(s.adverseSelectionCooldownUntil!==undefined)reasons.push('adverse selection cooldown until '+new Date(s.adverseSelectionCooldownUntil).toISOString()+' (awaiting clean rollover reconciliation)');
   if(s.kalshiGroupBlockedUntil!==undefined)reasons.push('Kalshi group rollover/cooldown until '+new Date(s.kalshiGroupBlockedUntil).toISOString()+' (awaiting clean reconciliation)');
   if(s.guardHalted)reasons.push('toxicity guard halted');
+  if(s.marketSequenceRecovery)reasons.push('awaiting fresh market snapshots and post-sequence-gap reconciliation');
   if(s.marketFailure)reasons.push('market connection failed: '+(s.marketFailureReason??'unknown reason'));
   if(s.feedFailure)reasons.push('pricing feed failed: '+(s.feedFailureReason??'unknown reason'));
   if(!s.privateReady)reasons.push('private account feeds not ready');

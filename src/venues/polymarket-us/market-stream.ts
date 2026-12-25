@@ -1,3 +1,4 @@
+import {PolySequence,PolySequenceGap} from './sequence.js';
 import {wsReceipt} from '../../core/action-latency.js';
 import { parsePrice,parseQty } from "../../core/fixed-point.js";
 import type { BookSnapshot,Level } from "../../core/types.js";
@@ -37,12 +38,12 @@ function marketSlug(raw:unknown):string|undefined{
   const slug=(raw as Record<string,unknown>).marketSlug;
   return typeof slug==="string"&&slug.length?slug:undefined;
 }
-export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Record<string,unknown>,event:ReplayEvent)=>void,onDisconnect:(s:string)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket){
+export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Record<string,unknown>,event:ReplayEvent)=>void,onDisconnect:(s:string,kind?:"sequence_gap")=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket){
   const path="/v1/ws/markets",ws=factory("wss://api.polymarket.us"+path,auth.headers("GET",path));
-  const subscribed=new Set(slugs);let disconnected=false;
-  function disconnect(reason:string,close=false){
+  const subscribed=new Set(slugs),sequence=new PolySequence();let disconnected=false;
+  function disconnect(reason:string,close=false,kind?:"sequence_gap"){
     if(disconnected)return;disconnected=true;
-    try{onDisconnect(reason);}finally{if(close)ws.close();}
+    try{onDisconnect(reason,kind);}finally{if(close)ws.close();}
   }
   ws.addEventListener("open",()=>{try{for(const type of ["MARKET_DATA","TRADE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type,marketSlugs:[...subscribed]}}));onOpen();}catch(err){disconnect("PolyUS market subscription error: "+errorMessage(err),true);}});
   ws.addEventListener("message",wsReceipt<MessageEvent>("poly_market",evt=>{
@@ -50,10 +51,14 @@ export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Rec
     try{
       const f=socketJson(evt.data),atMs=Date.now();
       if(f.error)throw new Error("subscription error: "+(typeof f.error==="string"?f.error:JSON.stringify(f.error)));
+      // Envelope sequence is per subscription, including filtered-out broadcast trades.
+      const scope="marketData" in f?"MARKET_DATA":"trade" in f?"TRADE":undefined;
+      if(scope&&!sequence.accept("subscription:"+scope,f))return;
       if("marketData" in f){
         const slug=marketSlug(f.marketData);
         if(slug&&subscribed.has(slug)){
           // A bad subscribed book must still fail closed; it is not safe to quote stale depth.
+          if(!sequence.accept("book:"+slug,object(f.marketData)))return;
           const book=parsePolyBook(f.marketData,atMs);
           onFrame(f,{kind:"book",atMs,book});
         }else if(!slug)logThrottled("PolyUS book ignored","missing-slug",{reason:"missing or invalid marketSlug"});
@@ -64,6 +69,7 @@ export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Rec
           logThrottled("PolyUS trade ignored",slug?"unsubscribed":"missing-slug",{marketSlug:slug,reason:slug?"unsubscribed market":"missing or invalid marketSlug"});
           return;
         }
+        if(!sequence.accept("trade:"+slug,object(f.trade)))return;
         let trade:ReturnType<typeof polyTrade>;
         try{trade=polyTrade(f,atMs);}catch(err){
           // Isolate bad prints, not errors in downstream state or accounting callbacks.
@@ -72,7 +78,7 @@ export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Rec
         }
         if(trade)onFrame(f,trade);
       }
-    }catch(err){disconnect("PolyUS market frame error: "+errorMessage(err),true);}
+    }catch(err){if(err instanceof PolySequenceGap)disconnect("PolyUS market sequence resync: "+errorMessage(err),true,"sequence_gap");else disconnect("PolyUS market frame error: "+errorMessage(err),true);}
   }));
   ws.addEventListener("error",()=>disconnect("PolyUS market error",true));ws.addEventListener("close",()=>disconnect("PolyUS market closed"));return ws;
 }

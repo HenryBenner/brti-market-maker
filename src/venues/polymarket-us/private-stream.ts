@@ -1,3 +1,4 @@
+import {PolySequence} from './sequence.js';
 import {wsReceipt} from '../../core/action-latency.js';
 import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,errorDetails,type SocketFactory } from "../common.js";
@@ -67,7 +68,7 @@ export class PolyPrivateStream{
   connect(){
     this.socket?.close();const gen=++this.generation;this.bootstrapped=this.ordersReady=this.balanceReady=false;this.queued=[];this.positions.clear();
     const path="/v1/ws/private",ws=this.factory("wss://api.polymarket.us"+path,this.client.auth.headers("GET",path));this.socket=ws;
-    let failed=false;
+    let failed=false;const sequence=new PolySequence();
     const current=()=>!failed&&gen===this.generation&&ws.readyState===WebSocket.OPEN;
     const fail=(reason:string)=>{if(failed||gen!==this.generation)return;failed=true;this.bootstrapped=this.ordersReady=this.balanceReady=false;this.onDisconnect(reason);ws.close();};
     const badFrame=(f:Record<string,unknown>|undefined,e:unknown)=>{const reason=reportPrivateFrameError('polymarket-us',f,e);fail('PolyUS private frame error: '+reason);};
@@ -77,6 +78,8 @@ export class PolyPrivateStream{
       void this.client.request("GET","/v1/account/balances").then(raw=>{if(!current())return;balanceSnapshot(raw);this.balanceReady=true;}).catch(e=>bootstrapFailure('balance',e));
     }catch(e){fail('PolyUS private subscription failed: '+privateErrorMessage(e));}});
     ws.addEventListener("message",wsReceipt<MessageEvent>("poly_private",evt=>{let f:Record<string,unknown>|undefined;try{if(!current())return;f=socketJson(evt.data);if(!Object.keys(f).length)throw new Error('empty PolyUS private frame');if(f.error!=null)throw privateSubscriptionError('subscription error',f.error);
+      const channel='orderSubscriptionSnapshot' in f?'ORDER_SNAPSHOT':'orderSubscriptionUpdate' in f?'ORDER':'positionSubscription' in f?'POSITION':'accountBalancesSnapshot' in f?'ACCOUNT_BALANCE':undefined;
+      if(channel&&!sequence.accept('private:'+channel,f))return;
       if('orderSubscriptionSnapshot' in f){const s=object(f.orderSubscriptionSnapshot);if(s.orders!=null)for(const o of array(s.orders))polyOrder(o);if(f.requestId==="ORDER_SNAPSHOT")this.ordersReady=s.eof===true;}
       if('accountBalancesSnapshot' in f){balanceSnapshot(f.accountBalancesSnapshot);this.balanceReady=true;}
       if(!this.bootstrapped&&'positionSubscription' in f)this.queued.push(f);else this.apply(f);

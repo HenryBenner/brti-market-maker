@@ -30,11 +30,11 @@ test("PolyUS falls back to maker side only for missing or placeholder intents",(
   assert.throws(()=>polyTrade({trade:{...trade(),maker:{intent:"ORDER_INTENT_UNDEFINED",side:"UNKNOWN"}}},100),/maker.side=UNKNOWN/);
 });
 function connect(onEvent?:(event:ReplayEvent)=>void){
-  const ws=new FakeSocket(),events:ReplayEvent[]=[],reasons:string[]=[];
+  const ws=new FakeSocket(),events:ReplayEvent[]=[],reasons:string[]=[],kinds:(string|undefined)[]=[];
   const auth=new PolyAuth("test-key",Buffer.alloc(32).toString("base64"));
-  openPolyMarketStream(auth,[slug],(_frame,event)=>{events.push(event);onEvent?.(event);},reason=>reasons.push(reason),()=>{},()=>ws as unknown as WebSocket);
+  openPolyMarketStream(auth,[slug],(_frame,event)=>{events.push(event);onEvent?.(event);},(reason,kind)=>{reasons.push(reason);kinds.push(kind);},()=>{},()=>ws as unknown as WebSocket);
   ws.dispatchEvent(new Event("open"));
-  return {ws,events,reasons};
+  return {ws,events,reasons,kinds};
 }
 test("PolyUS filters unsubscribed books and trades before parsing",()=>{
   const {ws,events,reasons}=connect();
@@ -86,4 +86,25 @@ test("PolyUS taker-side conflict is diagnostic only; absent side still parses",t
   assert.equal(polyTrade({trade:print},100)?.restingSide,"BID");
   assert.equal(polyTrade({trade:{...print,taker:undefined}},100)?.restingSide,"BID");
   assert.equal(logs.mock.calls.filter(c=>String(c.arguments[0]).includes("PolyUS maker/taker direction conflict")).length,1);
+});
+
+test('PolyUS sequence gap closes immediately before delivering the offending book and accepts a fresh connection',()=>{
+  const old=connect();old.ws.frame({epoch:'a',seq:100,marketData:book()});old.ws.frame({epoch:'a',seq:101,marketData:book()});
+  old.ws.frame({epoch:'a',seq:101,marketData:book()});old.ws.frame({epoch:'a',seq:103,marketData:book()});old.ws.frame({epoch:'a',seq:104,marketData:book()});
+  assert.equal(old.events.length,2);assert.deepEqual(old.kinds,['sequence_gap']);assert.match(old.reasons[0],/expected 102 got 103/);assert.equal(old.ws.closed,1);
+  const fresh=connect();fresh.ws.frame({epoch:'b',seq:'1',marketData:book()});assert.equal(fresh.events.length,1);assert.deepEqual(fresh.reasons,[]);
+});
+test('nested book counters detect epoch changes and preserve independent trade sequences',()=>{
+  const h=connect();h.ws.frame({marketData:{...book(),epoch:'a',seq:'9007199254740992'}});
+  h.ws.frame({trade:trade(),epoch:'trade-publisher',seq:20});
+  h.ws.frame({trade:trade('other'),epoch:'trade-publisher',seq:21});
+  h.ws.frame({trade:trade(),epoch:'trade-publisher',seq:22});
+  h.ws.frame({marketData:{...book(),epoch:'a',seq:'9007199254740993'}});
+  h.ws.frame({marketData:{...book(),epoch:'b',seq:0}});
+  assert.equal(h.events.length,4);assert.deepEqual(h.kinds,['sequence_gap']);assert.match(h.reasons[0],/epoch changed/);
+});
+test('partial or disappearing sequence metadata is a malformed-frame hard failure, not recoverable gap',()=>{
+  const h=connect();h.ws.frame({marketData:book(),epoch:'a',seq:1});h.ws.frame({marketData:book()});
+  assert.equal(h.events.length,1);assert.deepEqual(h.kinds,[undefined]);assert.match(h.reasons[0],/metadata disappeared/);
+  const bad=connect();bad.ws.frame({marketData:book(),epoch:'a',seq:9007199254740992});assert.equal(bad.events.length,0);assert.match(bad.reasons[0],/invalid PolyUS epoch/);
 });
