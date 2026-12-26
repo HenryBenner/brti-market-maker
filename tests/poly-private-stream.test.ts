@@ -2,6 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {setImmediate} from "node:timers/promises";
 import {PolyPrivateStream,parsePolyPosition,parsePolyFill,parsePolyOrderUpdate} from "../src/venues/polymarket-us/private-stream.js";
+import {btc15mScope,type MarketScope} from '../src/venues/market-scope.js';
 import {PolyAuth} from "../src/venues/polymarket-us/auth.js";
 import type {PolyClient} from "../src/venues/polymarket-us/client.js";
 
@@ -20,7 +21,7 @@ function deferred<T>(){
 }
 const usd={balances:[{currency:"USD"}]};
 const orders=(eof=true)=>({requestId:"ORDER_SNAPSHOT",orderSubscriptionSnapshot:{eof}});
-function harness(onFrame:(frame:Record<string,unknown>)=>void=()=>{}){
+function harness(onFrame:(frame:Record<string,unknown>)=>void=()=>{},scope?:MarketScope,onIgnored=()=>{}){
   const sockets:FakeSocket[]=[],reasons:string[]=[],requests:{method:string;path:string}[]=[];
   const positions:ReturnType<typeof deferred<unknown>>[]=[],balances:ReturnType<typeof deferred<unknown>>[]=[];
   const client:Pick<PolyClient,"positions"|"auth"|"request">={
@@ -28,7 +29,7 @@ function harness(onFrame:(frame:Record<string,unknown>)=>void=()=>{}){
     positions:()=>{const p=deferred<unknown>();positions.push(p);return p.promise;},
     request:(method,path)=>{requests.push({method,path});const p=deferred<unknown>();balances.push(p);return p.promise;}
   };
-  const stream=new PolyPrivateStream(client,onFrame,r=>reasons.push(r),()=>{const ws=new FakeSocket();sockets.push(ws);return ws as unknown as WebSocket;});
+  const stream=new PolyPrivateStream(client,onFrame,r=>reasons.push(r),()=>{const ws=new FakeSocket();sockets.push(ws);return ws as unknown as WebSocket;},scope,onIgnored);
   const connect=()=>{stream.connect();const ws=sockets.at(-1)!;ws.open();return ws;};
   return {stream,connect,positions,balances,reasons,requests};
 }
@@ -187,4 +188,16 @@ test('private sequence gap fails closed before applying the missing-execution su
   h.positions[0].resolve({positions:{},eof:true});h.balances[0].resolve(usd);await setImmediate();
   ws.frame({...orders(),epoch:'private-a',seq:10});assert(h.stream.ready);const count=applied;
   ws.frame({...orders(),epoch:'private-a',seq:12});assert.equal(h.stream.ready,false);assert.equal(applied,count);assert.match(h.reasons[0],/private frame error: sequence gap/);
+});
+
+test("scoped PolyUS private bootstrap and position updates ignore unrelated markets without relaxing managed schema checks",async()=>{
+  let ignored=0;const h=harness(()=>{},btc15mScope,()=>ignored++),ws=h.connect();
+  const unrelated={marketMetadata:{slug:"soccer-example"},netPositionDecimal:"1.23456"};
+  ws.frame({requestId:"ORDER_SNAPSHOT",orderSubscriptionSnapshot:{eof:true,orders:[{id:"manual",marketSlug:"soccer-example",state:"EXTERNAL_SCHEMA"}]}});
+  h.positions[0].resolve({positions:[unrelated],eof:true});h.balances[0].resolve(usd);
+  await setImmediate();assert(h.stream.ready);assert.deepEqual(h.stream.snapshot,[]);assert.equal(ignored,2);
+  ws.frame(positionFrame(unrelated));assert(h.stream.ready);assert.equal(ignored,3);
+  ws.frame(positionFrame(livePosition));assert.equal(h.stream.snapshot[0].marketId,slug);
+  ws.frame(positionFrame({...livePosition,netPositionDecimal:"invalid"}));
+  assert.equal(h.stream.ready,false);assert.match(h.reasons[0],/PolyUS private frame error/);h.stream.close();
 });

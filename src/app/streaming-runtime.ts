@@ -17,6 +17,8 @@ import {PolyClient} from '../venues/polymarket-us/client.js';
 import {openPolyMarketStream} from '../venues/polymarket-us/market-stream.js';
 import {PolyPrivateStream,parsePolyFill,parsePolyOrderUpdate,parsePositionSnapshot} from '../venues/polymarket-us/private-stream.js';
 import {kalshiAccount,polyAccount,kalshiOrder,settlement} from '../venues/account.js';
+import {btc15mScope,checkLiveStartup,scopedAccounts} from '../venues/market-scope.js';
+import {privateId} from '../venues/private-schema.js';
 import {createLiveTransport} from '../venues/live-transport.js';
 import {loadKalshiFees,kalshiFee} from '../venues/kalshi/fees.js';
 import {nativeSocket,object,errorDetails,transientReadError,VenueReadError,sleepMs} from '../venues/common.js';
@@ -70,7 +72,7 @@ export function handleKalshiGroupUpdate(frame:Record<string,unknown>,tracked:(id
   else if(event!=='created')halt('Kalshi order group '+event+': '+id);
 }
 export async function authoritativeShutdownOrders(transport:LiveTransport){
-  const orders=transport.openOrders?await transport.openOrders():(await transport.accounts()).flatMap(a=>a.orders);
+  const orders=(transport.openOrders?await transport.openOrders():scopedAccounts(await transport.accounts(),transport.marketScope).flatMap(a=>a.orders)).filter(o=>!transport.marketScope||transport.marketScope(o.venue,o.marketId));
   return {openOrders:orders.length,kalshiOpenOrders:orders.filter(o=>o.venue==='kalshi').length,polyOpenOrders:orders.filter(o=>o.venue==='polymarket-us').length,orders:orders.map(o=>({venue:o.venue,id:o.id,market:o.marketId}))};
 }
 export async function doctor(){
@@ -115,10 +117,10 @@ export async function runStreaming(live:boolean){
     if(q.contract.venue!=='kalshi')return 0n;const series=q.contract.marketId.split('-')[0],f=feeSchedules.get(series);return f?kalshiFee(q.price,size,f.makerRatePpm):0n;
   },settings!,profile.cutoffSeconds);
   const onFatal=(reason:string)=>{manager?.halt(reason);log('Feed or account safety halt',{reason});};
-  const snapshot=live?await Promise.all([kalshiAccount(k),polyAccount(p)]):await paper!.accounts();
-  if(live&&snapshot.some(a=>a.orders.length||a.positions.some(x=>x.netYes!==0)))throw new Error('live requires flat dedicated accounts, with no open orders');
+  const marketScope=live&&profile.id==='15m-canary'?btc15mScope:undefined;
+  const snapshot=live?checkLiveStartup(await Promise.all([kalshiAccount(k,marketScope),polyAccount(p,marketScope)]),marketScope,(venue,ignored)=>log('Ignoring unrelated account exposure at live startup',{venue,ignoredPositions:ignored.positions,ignoredOpenOrders:ignored.orders})):await paper!.accounts();
   const groupWindow=live?new KalshiGroupWindow(profile.timeframeSeconds*1000,Date.now()):undefined,groupLimit=live?kalshiGroupLimit():undefined;
-  const transport:LiveTransport=paper??await createLiveTransport(k,p,()=>privateStream?.ready===true,groupLimit!,()=>manager?.contracts??initial,profile.clipMax,groupWindow?.windowEndMs);
+  const transport:LiveTransport=paper??await createLiveTransport(k,p,()=>privateStream?.ready===true,groupLimit!,()=>manager?.contracts??initial,profile.clipMax,groupWindow?.windowEndMs,marketScope);
   manager=new LiveManager(transport,ledger,cap,Date.now,message=>{setImmediate(()=>logThrottled(message,message,undefined,2000));},risk);
   manager.configureQuoteControls(profile.strategy!,profile.maxFeedAgeMs,profile.liveMinClipExplicit?profile.clipMin:undefined);
   manager.bootstrap(snapshot);manager.track(contracts);if(paper)paper.manager=manager;
@@ -178,6 +180,7 @@ export async function runStreaming(live:boolean){
     privateSockets.push(openKalshiStream(env.ws,k.auth,[],f=>{
       if(privateClosed)return;
       if(f.type==='subscribed'){const channel=object(f.msg).channel;if(typeof channel==='string')subscribed.add(channel);kalshiPrivateReady=subscribed.has('fill')&&subscribed.has('user_orders')&&subscribed.has('order_group_updates');}
+      if(marketScope&&(f.type==='fill'||f.type==='user_order')){const x=object(f.msg);if(!m.acceptsPrivateMarket('kalshi',privateId(f.type==='fill'?x.market_ticker??x.ticker:x.ticker??x.market_ticker,'Kalshi private ticker'),privateId(x.order_id,'Kalshi order_id'),typeof x.client_order_id==='string'?x.client_order_id:undefined))return;}
       const fill=parseKalshiFill(f);if(fill)m.onFill(fill);
       if(f.type==='user_order')m.onOrder(kalshiOrder(f.msg));
       handleKalshiGroupUpdate(f,id=>transport.trackedGroup?.(id)===true,onFatal,id=>{
@@ -188,7 +191,7 @@ export async function runStreaming(live:boolean){
         ledger.recordAudit('group-trigger:'+id,'kalshi_group_trigger',Date.now(),event);setImmediate(()=>log('Kalshi order group triggered',event));
       });
     },fail));
-    privateStream=new PolyPrivateStream(p,f=>{if(privateClosed)return;const fill=parsePolyFill(f);if(fill)m.onFill(fill);const obs=parsePolyOrderUpdate(f);if(obs)m.onOrder(obs);},fail);privateSockets.push(privateStream.connect());
+    privateStream=new PolyPrivateStream(p,f=>{if(privateClosed)return;if(marketScope&&'orderSubscriptionUpdate' in f){const o=object(object(object(f.orderSubscriptionUpdate).execution).order);if(!m.acceptsPrivateMarket('polymarket-us',privateId(o.marketSlug,'PolyUS order.marketSlug'),privateId(o.id,'PolyUS order.id')))return;}const fill=parsePolyFill(f);if(fill)m.onFill(fill);const obs=parsePolyOrderUpdate(f);if(obs)m.onOrder(obs);},fail,nativeSocket,marketScope,()=>m.noteUnrelatedActivity('polymarket-us'));privateSockets.push(privateStream.connect());
   }
   const runtimeState=(now:number):RuntimeQuoteState=>({stopping,managerHalted:m.halted,haltReason:m.reason,adverseSelectionCooldownUntil:m.adverseSelectionCooldownUntil,kalshiGroupBlockedUntil:groupWindow?.blocked(now)?groupWindow.windowEndMs:undefined,guardHalted:guard.isHalted,marketFailure,marketFailureReason,marketSequenceRecovery:marketRecovery.pending,feedFailure,feedFailureReason,
     privateReady:privateReady(),live,discoveryAgeMs:now-discoveryAt,accountAgeMs:now-accountAt,maintenance:maintenance.paused||polyMaintenance(now),kalshiMaintenance:maintenance.paused,maintenanceRecovery:maintenance.recovering,kalshiStatusUnknown:!maintenance.known});

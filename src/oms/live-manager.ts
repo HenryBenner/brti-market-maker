@@ -5,6 +5,7 @@ import {liveRiskConfig,type LiveRiskConfig} from '../config/live-risk.js';
 import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
+import {scopedAccounts,type MarketScope} from '../venues/market-scope.js';
 import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
 import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,type HttpError} from '../venues/common.js';
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
@@ -19,6 +20,7 @@ export interface BatchPlacementResult {
   failure?:{error:unknown};
 }
 export interface LiveTransport {
+  marketScope?:MarketScope;
   /** Set only by the exchange-free paper transport. */
   paperTrackBankroll?:boolean;
   paperQuoteCancelLeadMs?:number;
@@ -68,6 +70,8 @@ export class LiveManager{
   private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
   private readonly sideEpoch:Record<Side,number>={BID:0,ASK:0};
   private readonly definiteRejected=new Set<string>();private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
+  private readonly sharedVenues=new Set<Venue>();
+  private readonly scopedDiscrepancies=new Map<Venue,bigint>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
   private readonly haltedReconcileErrors=new Set<string>();
   private cooldownUntil?:number;private edgeResetAt?:number;private sessionPnlBaseline=0n;
@@ -79,7 +83,24 @@ export class LiveManager{
   private get quoteBlocked(){return this.halted||this.cooldownUntil!==undefined;}
   get submitting(){return this.busy||this.placing.size>0;}
   get contracts(){return [...this.known.values()];}
-  track(contracts:readonly CanonicalContract[]){for(const c of contracts){const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&(prior.id!==c.id||this.transport.readyForQuote&&prior.exchangeIndex!==c.exchangeIndex&&this.registry.active.some(o=>o.contract.venue===c.venue&&o.contract.marketId===c.marketId))){this.halt('contract identity or active exchange shard changed');return;}this.known.set(k,c);}}
+  private inScope(venue:Venue,market:string){return !this.transport.marketScope||this.transport.marketScope(venue,market);}
+  noteUnrelatedActivity(venue:Venue){
+    if(!this.transport.marketScope||this.sharedVenues.has(venue))return;
+    this.sharedVenues.add(venue);
+    this.report('Account-wide equity check unavailable for shared venue: '+venue+'; managed ledger and position reconciliation remain active');
+  }
+  acceptsPrivateMarket(venue:Venue,market:string,id?:string,clientId?:string){
+    if(this.inScope(venue,market))return true;
+    // A known identity must never be hidden by a conflicting external market label.
+    if(id&&this.registry.byExchange(venue,id)||clientId&&this.registry.get(clientId))throw new Error('private order market scope identity mismatch');
+    this.noteUnrelatedActivity(venue);return false;
+  }
+  private scopeSnapshot(accounts:AccountSnapshot[]){
+    const scoped=scopedAccounts(accounts,this.transport.marketScope);
+    for(const a of scoped)if(a.ignored&&(a.ignored.positions||a.ignored.orders))this.noteUnrelatedActivity(a.venue);
+    return scoped;
+  }
+  track(contracts:readonly CanonicalContract[]){for(const c of contracts){if(!this.inScope(c.venue,c.marketId)){this.halt('discovered contract outside managed market scope');return;}const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&(prior.id!==c.id||this.transport.readyForQuote&&prior.exchangeIndex!==c.exchangeIndex&&this.registry.active.some(o=>o.contract.venue===c.venue&&o.contract.marketId===c.marketId))){this.halt('contract identity or active exchange shard changed');return;}this.known.set(k,c);}}
   configureQuoteControls(settings:StrategySettings,maxBookAgeMs:number,minClip?:QtyInt){if(this.armed)throw new Error('quote controls must be configured before bootstrap');this.motion=new QuoteMotion(settings);this.motionMaxBookAge=maxBookAgeMs;this.minStrategyClip=minClip;}
   setBook(book:BookSnapshot){this.books.set(marketKey(book.venue,book.marketId),book);this.motion?.book(book);}
   resetBooks(){this.books.clear();this.motion?.resetBooks();}
@@ -112,6 +133,7 @@ export class LiveManager{
   }
   setFair(venue:Venue,market:string,v:PriceInt,now:number,pricing?:PricingTelemetry){const k=marketKey(venue,market);this.fair.set(k,{value:v,atMs:now,pricing});this.ledger.mark(venue,market,v,now,'live-mark:'+k+':'+now);this.ledger.markout(venue,market,v,now);}
   bootstrap(accounts:AccountSnapshot[]){
+    accounts=this.scopeSnapshot(accounts);
     if(this.armed||accounts.length!==2||new Set(accounts.map(x=>x.venue)).size!==2||accounts.some(a=>a.orders.length||a.positions.some(p=>p.netYes!==0))||this.ledger.positions().some(p=>p.net!==0))throw new Error('live startup requires flat dedicated venue accounts and no open orders');
     for(const a of accounts){this.capital.updateBalance(a.venue,a.total,a.free);this.initial.set(a.venue,a.total);}this.sessionPnlBaseline=this.ledger.netPnl();this.armed=true;
   }
@@ -132,7 +154,7 @@ export class LiveManager{
   }
   private beforeCutoff(q:Quote){const lead=(q.contract.venue==='polymarket-us'?this.paperPolyQuoteCancelLeadMs:undefined)??this.transport.paperQuoteCancelLeadMs??0;return this.now()<q.contract.windowEndMs-15000-lead;}
   private key(venue:Venue,id:string){return venue+':'+id;}
-  private inspectOrder(o:OrderState){return readContext({venue:o.contract.venue,market:o.contract.marketId,operation:'order-status'},()=>this.transport.inspect(o.contract.venue,o.venueOrderId!));}
+  private inspectOrder(o:OrderState){return readContext({venue:o.contract.venue,market:o.contract.marketId,operation:'order-status'},async()=>{const obs=await this.transport.inspect(o.contract.venue,o.venueOrderId!);if(this.transport.marketScope&&(obs.venue!==o.contract.venue||obs.id!==o.venueOrderId||obs.marketId!==o.contract.marketId))throw new Error('order-status identity mismatch');return obs;});}
   private deferOrderRead(o:OrderState,e:unknown){
     const ageMs=typeof o.createdMs==='number'&&Number.isFinite(o.createdMs)?this.now()-o.createdMs:NaN;
     if(!freshOrderStatusNotFound(o.contract.venue,ageMs,e))return false;
@@ -171,6 +193,7 @@ export class LiveManager{
   onFill(f:FillEvent){
     const seen=this.key(f.venue,f.fillId);if(this.seen.has(seen))return;
     try{
+      if(!this.acceptsPrivateMarket(f.venue,f.marketId,f.orderId))return;
       const o=this.registry.byExchange(f.venue,f.orderId);
       if(!o){if(!this.placing.has(f.venue))throw new Error('unknown private execution');const k=this.key(f.venue,f.orderId),xs=this.bufferedFills.get(k)??[];if(xs.length>=100)throw new Error('private execution buffer overflow');xs.push(f);this.bufferedFills.set(k,xs);return;}
       if(isTerminal(o)&&o.status!=='FILLED')throw new Error('execution arrived after terminal confirmation');
@@ -190,6 +213,7 @@ export class LiveManager{
   }
   onOrder(obs:OrderObservation){
     try{
+      if(!this.acceptsPrivateMarket(obs.venue,obs.marketId,obs.id,obs.clientId))return;
       if(obs.venue==='polymarket-us'&&obs.executionType==='EXECUTION_TYPE_REPLACE')throw new Error('unexpected PolyUS replacement: modify disabled; retaining reservation');
       let o=this.registry.byExchange(obs.venue,obs.id);
       if(!o&&obs.clientId){const local=this.registry.get(obs.clientId);if(local&&local.contract.venue===obs.venue&&local.contract.marketId===obs.marketId){this.registry.acknowledge(local.clientId,obs.id,this.now());o=this.registry.get(local.clientId);}}
@@ -335,6 +359,7 @@ export class LiveManager{
     if(this.busy)return;this.busy=true;
     try{
       this.checkSessionLoss();
+      if(wanted.some(q=>!this.inScope(q.contract.venue,q.contract.marketId)))throw new Error('quote outside managed market scope');
       // Depletion is venue-local, not an OMS integrity failure. Cancel that
       // venue's outstanding orders while preserving the other venue's quotes.
       wanted=wanted.filter(q=>this.transport.readyForQuote?.(q)!==false&&this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
@@ -385,7 +410,7 @@ export class LiveManager{
       if(overdue.length){if(!this.maintenancePending())throw new Error('cancellation still unconfirmed');for(const o of overdue)this.cancelSent.delete(o.clientId);}
       if([...this.reducing.values()].some(x=>this.now()-x.since>7000))throw new Error('reduction still unconfirmed');
       if([...this.ahead.values()].some(a=>this.now()-a.since>3000))throw new Error('missing private fills');
-      const before=this.registry.all.reduce((n,o)=>n+o.filled,0),accounts=await this.transport.accounts(),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
+      const before=this.registry.all.reduce((n,o)=>n+o.filled,0),accounts=this.scopeSnapshot(await this.transport.accounts()),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
       let positionsVerified=true,positionDeferred=false;
       const settlements=new Map<string,{contract:CanonicalContract;yes:boolean}>();
       for(const a of accounts){
@@ -420,8 +445,18 @@ export class LiveManager{
         for(const {contract,yes} of settlements.values())this.settle(contract,yes);
       }
       if(!positionDeferred&&this.registry.active.length===0&&this.ledger.positions().every(p=>p.net===0)){
-        const actual=accounts.reduce((v,a)=>v+a.total-(this.initial.get(a.venue)??a.total),0n),s=this.ledger.summary(),delta=actual-s.spread_pnl-s.inventory_pnl-s.fees_pnl;
-        this.ledger.addPnl('equity:'+this.now(),this.now(),'unexplained_pnl',delta-this.lastDiscrepancy);this.lastDiscrepancy=delta;
+        if(this.transport.marketScope){
+          // Cash and asset value are account-wide, not market-attributed. Once external
+          // exposure/activity is seen, its settlement can change equity even after it disappears.
+          // Keep the venue's buying power, managed ledger and all position/order checks active.
+          for(const a of accounts)if(!this.sharedVenues.has(a.venue)){
+            const s=this.ledger.summary(0,{venue:a.venue}),delta=a.total-(this.initial.get(a.venue)??a.total)-s.spread_pnl-s.inventory_pnl-s.fees_pnl;
+            this.ledger.addPnl('equity:'+a.venue+':'+this.now(),this.now(),'unexplained_pnl',delta-(this.scopedDiscrepancies.get(a.venue)??0n),{venue:a.venue});this.scopedDiscrepancies.set(a.venue,delta);
+          }
+        }else{
+          const actual=accounts.reduce((v,a)=>v+a.total-(this.initial.get(a.venue)??a.total),0n),s=this.ledger.summary(),delta=actual-s.spread_pnl-s.inventory_pnl-s.fees_pnl;
+          this.ledger.addPnl('equity:'+this.now(),this.now(),'unexplained_pnl',delta-this.lastDiscrepancy);this.lastDiscrepancy=delta;
+        }
       }
       const since=Math.max(0,this.now()-3600000);
       const breaker=this.risk?this.ledger.integrityBreaker(since):this.ledger.circuitBreaker(since);

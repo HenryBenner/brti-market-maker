@@ -14,7 +14,7 @@ Requires Node 22.16+ and npm.
     npm run check
     npm start
 
-Copy .env.example to .env. Use a dedicated, flat exchange account for eventual live operation and read-only credentials for testing where available. Never put API secrets in GitHub or chat. A Kalshi RSA or Ed25519 PEM can be loaded via KALSHI_PRIVATE_KEY_FILE (keep the file outside the repository). Alternatively use KALSHI_PRIVATE_KEY_PEM or KALSHI_ED25519_SEED. Set KALSHI_KEY_ID, POLYMARKET_KEY_ID, and POLYMARKET_SECRET_KEY. KALSHI_ENV defaults to demo; the Polymarket US API is independent and is not a Kalshi demo environment. The BRTI feed may require a separate entitlement: use BRTI_KEY_ID and BRTI_PRIVATE_KEY_FILE, BRTI_PRIVATE_KEY_PEM or BRTI_ED25519_SEED.
+Copy .env.example to .env. Keep the bot's managed markets dedicated and flat before live operation and read-only credentials for testing where available. Never put API secrets in GitHub or chat. A Kalshi RSA or Ed25519 PEM can be loaded via KALSHI_PRIVATE_KEY_FILE (keep the file outside the repository). Alternatively use KALSHI_PRIVATE_KEY_PEM or KALSHI_ED25519_SEED. Set KALSHI_KEY_ID, POLYMARKET_KEY_ID, and POLYMARKET_SECRET_KEY. KALSHI_ENV defaults to demo; the Polymarket US API is independent and is not a Kalshi demo environment. The BRTI feed may require a separate entitlement: use BRTI_KEY_ID and BRTI_PRIVATE_KEY_FILE, BRTI_PRIVATE_KEY_PEM or BRTI_ED25519_SEED.
 
     npm run doctor
 
@@ -80,7 +80,7 @@ The replay manifest is an array containing venue, market (actual exchange metada
 
 ## Live execution
 
-Do not use live until doctor, actual market rule review, streaming paper, and exchange-specific test execution have succeeded. Only enable live on a dedicated, flat account with no other bots or manual open orders. Use a small, explicitly bounded capital cap and confirm order-group limits. To opt in locally:
+Do not use live until doctor, actual market rule review, streaming paper, and exchange-specific test execution have succeeded. For the 15m-canary profile, live startup requires flat positions and no open orders on all Kalshi KXBTC15M- and Polymarket US cpc-btc-updown-15m- markets, including expired or undiscovered markets. Do not manually trade these prefixes or share them with another bot. Unrelated markets are ignored at startup (counts are logged) and left untouched by reconciliation and shutdown. Other live profiles still require fully flat dedicated accounts. Use a small, explicitly bounded capital cap and confirm order-group limits. To opt in locally:
 
     LIVE_TRADING_ENABLED=I_ACCEPT_REAL_ORDER_RISK
     LIVE_DEDICATED_ACCOUNT=1
@@ -96,7 +96,7 @@ The code creates a dedicated Kalshi order group, uses post-only GTD limit orders
 
 The runtime pauses when pricing/books/market discovery or account snapshots are stale, during maintenance, during gamma risk, or when toxicity blocks a side. Unexpected executions, unconfirmed state, private disconnects, account discrepancies, or accounting circuit breakers latch a halt. It cancels known orders, triggers the dedicated Kalshi group, and attempts to cancel managed PolyUS orders. An unconfirmed cancel is not proof that an order is gone. Check the exchange manually after a halt or crash.
 
-Use Ctrl+C or SIGTERM for controlled shutdown. The runtime cancels and checks live orders before closing; a nonzero exit warns that exchange state may be unresolved. Do not use automatic live service restart after a halt without reconciling the actual account. A restart currently refuses any pre-existing nonzero positions or open orders; it does not adopt unrelated orders or automatically recover a non-flat account.
+Use Ctrl+C or SIGTERM for controlled shutdown. The runtime cancels and checks live orders before closing; a nonzero exit warns that exchange state may be unresolved. Do not use automatic live service restart after a halt without reconciling the actual account. A restart refuses any pre-existing nonzero positions or open orders within the managed scope (the full account for other profiles). It never adopts unrelated orders or automatically recovers a non-flat managed portfolio.
 
 ## Architecture
 
@@ -114,7 +114,7 @@ After building, run `npm run trends -- data/stream-paper-123.db data/stream-pape
 
 - Install the pinned official SDK and check actual authenticated responses; this development environment could not reach package registries or the exchanges. Mock fixtures are not a substitute for real exchange messages.
 - Validate BRTI feed entitlements, 1 Hz alignment and 5 Hz timestamps, accurate exchange-specific rule text, market window mapping, and PolyUS settlement-price units. The system rejects unknown outcomes and does not synthesize live settlements.
-- Confirm fees/rebates, PolyUS private execution schema and position decimal fields, order-group behavior and cancellation latency in an appropriate test environment. Actual fills are the accounting source; delayed rebates, transfers, and funding require independent cash reconciliation. Flat-account equity discrepancies halt rather than silently attributing funding.
+- Confirm fees/rebates, PolyUS private execution schema and position decimal fields, order-group behavior and cancellation latency in an appropriate test environment. Actual fills are the accounting source; delayed rebates, transfers, and funding require independent cash reconciliation. Flat-account equity discrepancies halt rather than silently attributing funding. For the scoped BTC 15m profile, if unrelated orders or positions are observed on a venue, its account-wide equity change cannot be attributed to the bot, so that venue's aggregate equity comparison is skipped for the rest of the session and the limitation is logged. The other clean venue's equity check, all managed order/position checks, actual free buying power, ledger integrity, and session loss cap remain active. Independently reconcile shared-account cash and equity.
 - Validate discovery pagination and category/backstop filters on actual listings. Exact cross-venue pairs may not exist. Market eligibility is not assumed.
 - The cap and dynamic clip sizing are conservative, uncalibrated defaults. Calibrate half-spread, trading-flow sensitivity, inventory and volatility before capital use. No profitability claim is made.
 - Recovery is deliberately fail-closed for a non-flat account. Full automatic journal recovery/adoption and backfilling missing private executions are not provided; the operator must resolve uncertain orders and positions before restart.

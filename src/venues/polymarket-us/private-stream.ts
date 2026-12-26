@@ -1,3 +1,4 @@
+import {externalExposure,type MarketScope} from '../market-scope.js';
 import {PolySequence} from './sequence.js';
 import {polyProcessingDelayMessage} from './processing-delay.js';
 import {wsReceipt} from '../../core/action-latency.js';
@@ -22,10 +23,20 @@ function positionMarketId(p:Record<string,unknown>,envelope?:Record<string,unkno
 export function parsePolyPosition(raw:unknown,marketId?:string):Position{
   const p=object(raw);return {marketId:privateId(marketId??positionMarketId(p),'PolyUS position market slug'),netYes:privateQty(p.netPositionDecimal??p.netPosition,'PolyUS netPosition',true),available:privateQty(p.qtyAvailableDecimal??p.qtyAvailable??0,'PolyUS qtyAvailable',true)};
 }
-export function parsePositionSnapshot(raw:unknown):Position[]{
+export function parsePositionSnapshot(raw:unknown,scope?:MarketScope,onIgnored=()=>{}):Position[]{
   const positions=object(raw).positions;
-  if(Array.isArray(positions))return positions.map(p=>parsePolyPosition(p));
-  return Object.entries(object(positions)).map(([id,p])=>parsePolyPosition(p,id));
+  const parse=(raw:unknown,id?:string)=>{
+    const p=object(raw),marketId=privateId(id??positionMarketId(p),'PolyUS position market slug');
+    if(scope&&!scope('polymarket-us',marketId)){
+      // Object keys are slugs in V1. Refuse conflicting explicit managed identity.
+      if((nonempty(p.marketSlug)??metadataSlug(p)??positionIdSlug(p.positionId))&&scope('polymarket-us',positionMarketId(p)))throw new Error('PolyUS position snapshot identity mismatch');
+      if(externalExposure(p.netPositionDecimal??p.netPosition))onIgnored();
+      return [];
+    }
+    return [parsePolyPosition(p,marketId)];
+  };
+  if(Array.isArray(positions))return positions.flatMap(p=>parse(p));
+  return Object.entries(object(positions)).flatMap(([id,p])=>parse(p,id));
 }
 export function parsePolyFill(raw:unknown):FillEvent|undefined{
   const f=object(raw);if(!('orderSubscriptionUpdate' in f))return;
@@ -65,7 +76,7 @@ export class PolyPrivateStream{
   private bootstrapped=false;private ordersReady=false;private balanceReady=false;private generation=0;
   private positions=new Map<string,Position>();
   private queued:Record<string,unknown>[]=[];
-  constructor(private readonly client:Pick<PolyClient,"positions"|"auth"|"request">,private readonly onFrame:(frame:Record<string,unknown>)=>void,private readonly onDisconnect:(s:string)=>void,private readonly factory:SocketFactory=nativeSocket){}
+  constructor(private readonly client:Pick<PolyClient,"positions"|"auth"|"request">,private readonly onFrame:(frame:Record<string,unknown>)=>void,private readonly onDisconnect:(s:string)=>void,private readonly factory:SocketFactory=nativeSocket,private readonly scope?:MarketScope,private readonly onIgnored=()=>{}){}
   get ready(){return this.bootstrapped&&this.ordersReady&&this.balanceReady&&this.socket?.readyState===WebSocket.OPEN;}
   get snapshot(){return [...this.positions.values()];}
   connect(){
@@ -77,13 +88,13 @@ export class PolyPrivateStream{
     const badFrame=(f:Record<string,unknown>|undefined,e:unknown)=>{const reason=reportPrivateFrameError('polymarket-us',f,e);fail('PolyUS private frame error: '+reason);};
     const bootstrapFailure=(stage:string,e:unknown)=>{if(!current())return;logThrottled('PolyUS private REST bootstrap failed',stage,{venue:'polymarket-us',stage,...errorDetails(e)},5000);fail('PolyUS REST '+stage+' bootstrap failed: '+privateErrorMessage(e));};
     ws.addEventListener("open",()=>{try{if(!current())return;for(const type of ["ORDER","ORDER_SNAPSHOT","POSITION","ACCOUNT_BALANCE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type}}));
-      void this.client.positions().then(raw=>{if(!current())return;for(const p of parsePositionSnapshot(raw))this.positions.set(p.marketId,p);this.bootstrapped=true;for(const f of this.queued){try{this.apply(f);}catch(e){badFrame(f,e);break;}}this.queued=[];}).catch(e=>bootstrapFailure('position',e));
+      void this.client.positions().then(raw=>{if(!current())return;for(const p of parsePositionSnapshot(raw,this.scope,this.onIgnored))this.positions.set(p.marketId,p);this.bootstrapped=true;for(const f of this.queued){try{this.apply(f);}catch(e){badFrame(f,e);break;}}this.queued=[];}).catch(e=>bootstrapFailure('position',e));
       void this.client.request("GET","/v1/account/balances").then(raw=>{if(!current())return;balanceSnapshot(raw);this.balanceReady=true;}).catch(e=>bootstrapFailure('balance',e));
     }catch(e){fail('PolyUS private subscription failed: '+privateErrorMessage(e));}});
     ws.addEventListener("message",wsReceipt<MessageEvent>("poly_private",evt=>{let f:Record<string,unknown>|undefined;try{if(!current())return;f=socketJson(evt.data);if(!Object.keys(f).length)throw new Error('empty PolyUS private frame');if(f.error!=null)throw privateSubscriptionError('subscription error',f.error);
       const channel='orderSubscriptionSnapshot' in f?'ORDER_SNAPSHOT':'orderSubscriptionUpdate' in f?'ORDER':'positionSubscription' in f?'POSITION':'accountBalancesSnapshot' in f?'ACCOUNT_BALANCE':undefined;
       if(channel&&!sequence.accept('private:'+channel,f))return;
-      if('orderSubscriptionSnapshot' in f){const s=object(f.orderSubscriptionSnapshot);if(s.orders!=null)for(const o of array(s.orders))polyOrder(o);if(f.requestId==="ORDER_SNAPSHOT")this.ordersReady=s.eof===true;}
+      if('orderSubscriptionSnapshot' in f){const s=object(f.orderSubscriptionSnapshot);if(s.orders!=null)for(const o of array(s.orders)){if(this.scope&&!this.scope('polymarket-us',privateId(object(o).marketSlug,'PolyUS order.marketSlug'))){this.onIgnored();continue;}polyOrder(o);}if(f.requestId==="ORDER_SNAPSHOT")this.ordersReady=s.eof===true;}
       if('accountBalancesSnapshot' in f){balanceSnapshot(f.accountBalancesSnapshot);this.balanceReady=true;}
       if(!this.bootstrapped&&'positionSubscription' in f)this.queued.push(f);else this.apply(f);
     }catch(e){badFrame(f,e);}}));
@@ -96,6 +107,7 @@ export class PolyPrivateStream{
       const p=after??before;
       if(!p)throw new Error("missing PolyUS position before and after state");
       const marketId=positionMarketId(p,x,before);
+      if(this.scope&&!this.scope('polymarket-us',marketId)){this.onIgnored();return;}
       if(after){
         if(after.netPositionDecimal==null&&after.netPosition==null){
           // A partial WS position update is informational. Do not fabricate a flat

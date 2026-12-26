@@ -4,9 +4,10 @@ import {array,object,string,HttpError,readContext,type RequestPriority} from './
 import {privateId,privateMoney,privateQty} from './private-schema.js';
 import type {KalshiClient} from './kalshi/client.js';
 import type {PolyClient} from './polymarket-us/client.js';
+import {externalExposure,type MarketScope,type IgnoredExposure} from './market-scope.js';
 import {parsePositionSnapshot} from './polymarket-us/private-stream.js';
 export interface OrderObservation {venue:Venue;id:string;marketId:string;clientId?:string;status:OrderStatus;filled:QtyInt;remaining:QtyInt;executionType?:string;processingDelay?:boolean}
-export interface AccountSnapshot {venue:Venue;free:bigint;total:bigint;positions:Position[];orders:OrderObservation[]}
+export interface AccountSnapshot {venue:Venue;free:bigint;total:bigint;positions:Position[];orders:OrderObservation[];ignored?:IgnoredExposure}
 function kalshiStatus(s:unknown,filled:number):OrderStatus{
   if(s==='resting')return filled?'PARTIAL':'RESTING';if(s==='executed')return 'FILLED';if(s==='canceled')return 'CANCELED';if(s==='pending')return 'PENDING';throw new Error('unsupported Kalshi order status');
 }
@@ -40,30 +41,34 @@ export async function kalshiRecentOrders(k:Pick<KalshiClient,'request'>,ticker:s
   const path='/trade-api/v2/portfolio/orders?limit=200&ticker='+encodeURIComponent(ticker)+'&min_ts='+Math.max(0,Math.floor(createdMs/1000)-5);
   return (await kalshiPages(k,path,'orders','emergency',3)).map(kalshiOrder);
 }
-export async function kalshiOpenOrders(k:Pick<KalshiClient,'request'>,priority:RequestPriority=false){
-  return (await kalshiPages(k,'/trade-api/v2/portfolio/orders?limit=200&status=resting','orders',priority)).map(kalshiOrder);
+function scopedOrders(raw:unknown[],venue:Venue,scope?:MarketScope,ignored?:IgnoredExposure){
+  return raw.filter(row=>{if(!scope)return true;const x=object(row),market=privateId(venue==='kalshi'?x.ticker??x.market_ticker:x.marketSlug,venue+' order market');if(scope(venue,market))return true;if(ignored)ignored.orders++;return false;}).map(venue==='kalshi'?kalshiOrder:polyOrder);
 }
-export async function polyOpenOrders(p:Pick<PolyClient,'request'>,priority:RequestPriority=false,market?:string){
-  return array(object(await p.request('GET','/v1/orders/open'+(market?'?slugs='+encodeURIComponent(market):''),undefined,priority)).orders).map(polyOrder);
+export async function kalshiOpenOrders(k:Pick<KalshiClient,'request'>,priority:RequestPriority=false,scope?:MarketScope){
+  return scopedOrders(await kalshiPages(k,'/trade-api/v2/portfolio/orders?limit=200&status=resting','orders',priority),'kalshi',scope);
+}
+export async function polyOpenOrders(p:Pick<PolyClient,'request'>,priority:RequestPriority=false,market?:string,scope?:MarketScope){
+  return scopedOrders(array(object(await p.request('GET','/v1/orders/open'+(market?'?slugs='+encodeURIComponent(market):''),undefined,priority)).orders),'polymarket-us',scope);
 }
 export async function polyRecentTradeCount(p:Pick<PolyClient,'request'>,market:string){
   // V1 portfolio activities expose trades, not the client-created order ID.
   return array(object(await p.request('GET','/v1/portfolio/activities?limit=100&types=ACTIVITY_TYPE_TRADE&marketSlug='+encodeURIComponent(market),undefined,'emergency')).activities).length;
 }
-export async function kalshiAccount(k:Pick<KalshiClient,'request'>):Promise<AccountSnapshot>{
+export async function kalshiAccount(k:Pick<KalshiClient,'request'>,scope?:MarketScope):Promise<AccountSnapshot>{
   return readContext({venue:'kalshi',operation:'account'},async()=>{
   const [balance,positions,orders]=await Promise.all([k.request('GET','/trade-api/v2/portfolio/balance'),kalshiPages(k,'/trade-api/v2/portfolio/positions?limit=200&count_filter=position','market_positions'),kalshiPages(k,'/trade-api/v2/portfolio/orders?limit=200&status=resting','orders')]);
   const b=object(balance),free=b.balance_dollars!=null?privateMoney(b.balance_dollars,'Kalshi balance_dollars'):privateMoney(b.balance,'Kalshi balance',0)*10000n;
   const value=b.portfolio_value_dollars!=null?privateMoney(b.portfolio_value_dollars,'Kalshi portfolio_value_dollars'):privateMoney(b.portfolio_value,'Kalshi portfolio_value',0)*10000n;
-  return {venue:'kalshi',free,total:free+value,positions:positions.map(raw=>{const p=object(raw),netYes=privateQty(p.position_fp,'Kalshi position_fp',true);return {marketId:privateId(p.ticker,'Kalshi position ticker'),netYes,available:netYes};}),orders:orders.map(kalshiOrder)};});
+  const ignored={positions:0,orders:0};
+  return {venue:'kalshi',free,total:free+value,positions:positions.flatMap(raw=>{const p=object(raw),marketId=privateId(p.ticker,'Kalshi position ticker');if(scope&&!scope('kalshi',marketId)){if(externalExposure(p.position_fp))ignored.positions++;return [];}const netYes=privateQty(p.position_fp,'Kalshi position_fp',true);return [{marketId,netYes,available:netYes}];}),orders:scopedOrders(orders,'kalshi',scope,ignored),...(scope?{ignored}:{})};});
 }
-export async function polyAccount(p:Pick<PolyClient,'request'>):Promise<AccountSnapshot>{
+export async function polyAccount(p:Pick<PolyClient,'request'>,scope?:MarketScope):Promise<AccountSnapshot>{
   return readContext({venue:'polymarket-us',operation:'account'},async()=>{
   const [balances,orders]=await Promise.all([p.request('GET','/v1/account/balances'),p.request('GET','/v1/orders/open')]);
   const b=array(object(balances).balances).map(object).find(x=>x.currency==='USD');if(!b)throw new Error('missing USD account');const free=privateMoney(b.buyingPower,'PolyUS buyingPower'),cash=privateMoney(b.currentBalance,'PolyUS currentBalance'),total=cash+privateMoney(b.assetNotional??0,'PolyUS assetNotional');
-  const positions:Position[]=[];let cursor='';const seen=new Set<string>();
-  for(let i=0;;i++){if(i>=100||seen.has(cursor))throw new Error('incomplete PolyUS position pagination');seen.add(cursor);const page=object(await p.request('GET','/v1/portfolio/positions?limit=100'+(cursor?'&cursor='+encodeURIComponent(cursor):'')));positions.push(...parsePositionSnapshot(page));if(page.eof===true||(!page.nextCursor&&page.eof!==false))break;cursor=string(page.nextCursor);}
-  return {venue:'polymarket-us',free,total:total>free?total:free,positions,orders:array(object(orders).orders).map(polyOrder)};});
+  const positions:Position[]=[],ignored={positions:0,orders:0};let cursor='';const seen=new Set<string>();
+  for(let i=0;;i++){if(i>=100||seen.has(cursor))throw new Error('incomplete PolyUS position pagination');seen.add(cursor);const page=object(await p.request('GET','/v1/portfolio/positions?limit=100'+(cursor?'&cursor='+encodeURIComponent(cursor):'')));positions.push(...parsePositionSnapshot(page,scope,()=>ignored.positions++));if(page.eof===true||(!page.nextCursor&&page.eof!==false))break;cursor=string(page.nextCursor);}
+  return {venue:'polymarket-us',free,total:total>free?total:free,positions,orders:scopedOrders(array(object(orders).orders),'polymarket-us',scope,ignored),...(scope?{ignored}:{})};});
 }
 export async function orderStatus(k:Pick<KalshiClient,'request'>,p:Pick<PolyClient,'request'>,venue:Venue,id:string,priority:RequestPriority=false):Promise<OrderObservation>{
   const x=venue==='kalshi'?object(await k.request('GET','/trade-api/v2/portfolio/orders/'+encodeURIComponent(id),undefined,priority)):object(await p.request('GET','/v1/order/'+encodeURIComponent(id),undefined,priority));
