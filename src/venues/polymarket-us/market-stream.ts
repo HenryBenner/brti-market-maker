@@ -6,6 +6,8 @@ import { logThrottled } from "../../core/logger.js";
 import type { ReplayEvent } from "../../sim/microstructure-replay.js";
 import { array,object,decimal,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { PolyAuth } from "./auth.js";
+import {privateSocketReason} from "../private-schema.js";
+import {classifyWsClose,classifyWsError,type WsDisconnect} from "../ws-disconnect.js";
 export function parsePolyBook(raw:unknown,atMs=Date.now()):BookSnapshot{
   const m=object(raw);
   function levels(input:unknown):Level[]{return array(input??[]).map(row=>{const a=object(row),p=object(a.px);const qty=parseQty(decimal(a.qty));if(qty<0)throw new Error("negative book quantity");return {price:parsePrice(decimal(p.value)),qty};}).filter(r=>r.qty>0);}
@@ -38,12 +40,12 @@ function marketSlug(raw:unknown):string|undefined{
   const slug=(raw as Record<string,unknown>).marketSlug;
   return typeof slug==="string"&&slug.length?slug:undefined;
 }
-export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Record<string,unknown>,event:ReplayEvent)=>void,onDisconnect:(s:string,kind?:"sequence_gap")=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket){
+export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Record<string,unknown>,event:ReplayEvent)=>void,onDisconnect:(s:string,kind?:"sequence_gap",detail?:WsDisconnect)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket){
   const path="/v1/ws/markets",ws=factory("wss://api.polymarket.us"+path,auth.headers("GET",path));
   const subscribed=new Set(slugs),sequence=new PolySequence();let disconnected=false;
-  function disconnect(reason:string,close=false,kind?:"sequence_gap"){
+  function disconnect(reason:string,close=false,kind?:"sequence_gap",detail:WsDisconnect={kind:"fatal"}){
     if(disconnected)return;disconnected=true;
-    try{onDisconnect(reason,kind);}finally{if(close)ws.close();}
+    try{onDisconnect(reason,kind,detail);}finally{if(close)ws.close();}
   }
   ws.addEventListener("open",()=>{try{for(const type of ["MARKET_DATA","TRADE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type,marketSlugs:[...subscribed]}}));onOpen();}catch(err){disconnect("PolyUS market subscription error: "+errorMessage(err),true);}});
   ws.addEventListener("message",wsReceipt<MessageEvent>("poly_market",evt=>{
@@ -78,8 +80,8 @@ export function openPolyMarketStream(auth:PolyAuth,slugs:string[],onFrame:(x:Rec
         }
         if(trade)onFrame(f,trade);
       }
-    }catch(err){if(err instanceof PolySequenceGap)disconnect("PolyUS market sequence resync: "+errorMessage(err),true,"sequence_gap");else disconnect("PolyUS market frame error: "+errorMessage(err),true);}
+    }catch(err){if(err instanceof PolySequenceGap)disconnect("PolyUS market sequence resync: "+errorMessage(err),true,"sequence_gap",{kind:"transport"});else disconnect("PolyUS market frame error: "+errorMessage(err),true);}
   }));
-  ws.addEventListener("error",()=>disconnect("PolyUS market error",true));ws.addEventListener("close",()=>disconnect("PolyUS market closed"));return ws;
+  ws.addEventListener("error",evt=>{const reason="PolyUS market error"+privateSocketReason(evt);disconnect(reason,true,undefined,classifyWsError(reason));});ws.addEventListener("close",evt=>disconnect("PolyUS market closed"+privateSocketReason(evt),false,undefined,classifyWsClose(evt)));return ws;
 }
 

@@ -1,3 +1,4 @@
+import {classifyWsClose,classifyWsError,fatalWsReason,type WsDisconnect} from "../ws-disconnect.js";
 import {externalExposure,type MarketScope} from '../market-scope.js';
 import {PolySequence} from './sequence.js';
 import {polyProcessingDelayMessage} from './processing-delay.js';
@@ -71,15 +72,8 @@ function balanceSnapshot(raw:unknown){
   // Actual buying power and balances are required separately by REST reconciliation.
   for(const b of balances){privateId(b.currency,'PolyUS balance currency');if(b.currency==='USD')for(const name of ['buyingPower','currentBalance','assetNotional'])if(b[name]!=null)privateMoney(b[name],'PolyUS balance '+name);}
 }
-export type PolyPrivateDisconnect={kind:'rotation'|'transport'|'fatal';closeCode?:number};
-// Never classify authentication/policy failures as routine rotation, even with a 1001 code.
-const authFailure=(reason:string)=>/\b(?:401|403|4401|4403|unauthorized|unauthenticated|forbidden|auth(?:entication|orization) (?:failed|failure|required|error)|invalid (?:(?:api|access|private|public) )?(?:key|signature|credentials)|access denied)\b/i.test(reason);
-export function polyPrivateClose(event:Event):PolyPrivateDisconnect{
-  const e=event as CloseEvent,code=e.code,reason=e.reason??'';
-  if(authFailure(reason)||[4001,4003,4401,4403].includes(code))return {kind:'fatal',closeCode:code};
-  if(code===1001||/max connection age/i.test(reason))return {kind:'rotation',closeCode:code};
-  return {kind:[1000,1005,1006,1011,1012,1013].includes(code)?'transport':'fatal',closeCode:code};
-}
+export type PolyPrivateDisconnect=WsDisconnect;
+export const polyPrivateClose=classifyWsClose;
 export class PolyPrivateStream{
   private socket?:WebSocket;
   private bootstrapped=false;private ordersReady=false;private balanceReady=false;private generation=0;
@@ -95,7 +89,7 @@ export class PolyPrivateStream{
     const current=()=>!failed&&gen===this.generation&&ws.readyState===WebSocket.OPEN;
     const fail=(reason:string,detail:PolyPrivateDisconnect={kind:'fatal'})=>{if(failed||gen!==this.generation)return;failed=true;this.bootstrapped=this.ordersReady=this.balanceReady=false;this.onDisconnect(reason,detail);ws.close();};
     const badFrame=(f:Record<string,unknown>|undefined,e:unknown)=>{const reason=reportPrivateFrameError('polymarket-us',f,e);fail('PolyUS private frame error: '+reason);};
-    const bootstrapFailure=(stage:string,e:unknown)=>{if(!current())return;logThrottled('PolyUS private REST bootstrap failed',stage,{venue:'polymarket-us',stage,...errorDetails(e)},5000);const reason='PolyUS REST '+stage+' bootstrap failed: '+privateErrorMessage(e);fail(reason,{kind:!authFailure(reason)&&transientReadError(new VenueReadError({venue:'polymarket-us',operation:'account'},e))?'transport':'fatal'});};
+    const bootstrapFailure=(stage:string,e:unknown)=>{if(!current())return;logThrottled('PolyUS private REST bootstrap failed',stage,{venue:'polymarket-us',stage,...errorDetails(e)},5000);const reason='PolyUS REST '+stage+' bootstrap failed: '+privateErrorMessage(e);fail(reason,{kind:!fatalWsReason(reason)&&transientReadError(new VenueReadError({venue:'polymarket-us',operation:'account'},e))?'transport':'fatal'});};
     ws.addEventListener("open",()=>{try{if(!current())return;for(const type of ["ORDER","ORDER_SNAPSHOT","POSITION","ACCOUNT_BALANCE"])ws.send(JSON.stringify({subscribe:{requestId:type,subscriptionType:"SUBSCRIPTION_TYPE_"+type}}));
       void this.client.positions().then(raw=>{if(!current())return;for(const p of parsePositionSnapshot(raw,this.scope,this.onIgnored))this.positions.set(p.marketId,p);this.bootstrapped=true;for(const f of this.queued){try{this.apply(f);}catch(e){badFrame(f,e);break;}}this.queued=[];}).catch(e=>bootstrapFailure('position',e));
       void this.client.request("GET","/v1/account/balances").then(raw=>{if(!current())return;balanceSnapshot(raw);this.balanceReady=true;}).catch(e=>bootstrapFailure('balance',e));
@@ -107,7 +101,7 @@ export class PolyPrivateStream{
       if('accountBalancesSnapshot' in f){balanceSnapshot(f.accountBalancesSnapshot);this.balanceReady=true;}
       if(!this.bootstrapped&&'positionSubscription' in f)this.queued.push(f);else this.apply(f);
     }catch(e){badFrame(f,e);}}));
-    ws.addEventListener("close",evt=>fail("PolyUS private stream closed"+privateSocketReason(evt),polyPrivateClose(evt)));ws.addEventListener("error",evt=>{const reason="PolyUS private stream error"+privateSocketReason(evt);fail(reason,{kind:authFailure(reason)?'fatal':'transport'});});return ws;
+    ws.addEventListener("close",evt=>fail("PolyUS private stream closed"+privateSocketReason(evt),polyPrivateClose(evt)));ws.addEventListener("error",evt=>{const reason="PolyUS private stream error"+privateSocketReason(evt);fail(reason,classifyWsError(reason));});return ws;
   }
   private apply(f:Record<string,unknown>){
     if('positionSubscription' in f){

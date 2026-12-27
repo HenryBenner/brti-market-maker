@@ -5,7 +5,7 @@ export interface RuntimeQuoteState{
   adverseSelectionCooldownUntil?:number;
   kalshiGroupBlockedUntil?:number;
   marketFailure:boolean;marketFailureReason?:string;marketSequenceRecovery?:boolean;feedFailure:boolean;feedFailureReason?:string;
-  privateReady:boolean;polyPrivateRecovery?:boolean;live:boolean;discoveryAgeMs:number;accountAgeMs:number;maintenance:boolean;kalshiMaintenance?:boolean;maintenanceRecovery?:boolean;kalshiStatusUnknown?:boolean;
+  privateReady:boolean;polyPrivateRecovery?:boolean;kalshiPrivateRecovery?:boolean;live:boolean;discoveryAgeMs:number;accountAgeMs:number;maintenance:boolean;kalshiMaintenance?:boolean;maintenanceRecovery?:boolean;kalshiStatusUnknown?:boolean;
 }
 export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
   const reasons:string[]=[];
@@ -17,6 +17,7 @@ export function runtimeQuoteBlocks(s:RuntimeQuoteState):string[]{
   if(s.marketSequenceRecovery)reasons.push('awaiting fresh market snapshots and post-sequence-gap reconciliation');
   if(s.marketFailure)reasons.push('market connection failed: '+(s.marketFailureReason??'unknown reason'));
   if(s.feedFailure)reasons.push('pricing feed failed: '+(s.feedFailureReason??'unknown reason'));
+  if(s.kalshiPrivateRecovery)reasons.push('Kalshi WS reconnect awaiting clean account reconciliation');
   if(s.polyPrivateRecovery)reasons.push('PolyUS private reconnect awaiting clean account reconciliation');
   if(!s.privateReady)reasons.push('private account feeds not ready');
   if(s.discoveryAgeMs>=DISCOVERY_STALE_MS)reasons.push('market discovery stale (60s)');

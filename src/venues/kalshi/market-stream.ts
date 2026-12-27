@@ -3,6 +3,7 @@ import { parsePrice,parseQty,qty,complement,type PriceInt,type QtyInt } from "..
 import type { BookSnapshot,Level,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
 import type { KalshiAuth } from "./auth.js";
+import {classifyWsClose,classifyWsError,type WsDisconnect} from "../ws-disconnect.js";
 import {privateQty,privatePrice,privateMoney,privateId,privateFlag,privateErrorMessage,privateSocketReason,privateSubscriptionError,reportPrivateFrameError} from "../private-schema.js";
 function levels(raw:unknown):Map<PriceInt,QtyInt>{
   const result=new Map<PriceInt,QtyInt>();for(const item of array(raw??[])){const [p,q]=array(item);const size=parseQty(string(q));if(size<0)throw new Error("negative book size");if(size>0)result.set(parsePrice(string(p)),size);}return result;
@@ -45,12 +46,18 @@ export class KalshiBooks {
     const b=this.books.get(ticker)!;return snapshot(ticker,b.yes,b.no,atMs,sequence);
   }
 }
-export function openKalshiStream(url:string,auth:KalshiAuth,tickers:string[],onFrame:(frame:Record<string,unknown>)=>void,onDisconnect:(reason:string)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket,includePrivate=true){
+export const KALSHI_PRIVATE_CHANNELS=['fill','user_orders','market_positions','market_lifecycle_v2','order_group_updates'] as const;
+export class KalshiPrivateSubscriptions{
+  private readonly confirmed=new Set<string>();
+  observe(f:Record<string,unknown>){if(f.type==='subscribed'){const channel=object(f.msg).channel;if(typeof channel==='string')this.confirmed.add(channel);}}
+  get ready(){return KALSHI_PRIVATE_CHANNELS.every(c=>this.confirmed.has(c));}
+}
+export function openKalshiStream(url:string,auth:KalshiAuth,tickers:string[],onFrame:(frame:Record<string,unknown>)=>void,onDisconnect:(reason:string,detail:WsDisconnect)=>void,onOpen:()=>void=()=>{},factory:SocketFactory=nativeSocket,includePrivate=true){
   const ws=factory(url,auth.headers("GET",new URL(url).pathname));
   let failed=false;
-  const fail=(reason:string)=>{if(failed)return;failed=true;onDisconnect(reason);ws.close();};
-  ws.addEventListener("open",()=>{try{if(failed)return;if(tickers.length)ws.send(JSON.stringify({id:1,cmd:"subscribe",params:{channels:["orderbook_delta","trade"],market_tickers:tickers}}));if(includePrivate)ws.send(JSON.stringify({id:2,cmd:"subscribe",params:{channels:["fill","user_orders","market_positions","market_lifecycle_v2","order_group_updates"]}}));onOpen();}catch(e){fail('Kalshi subscription failed: '+privateErrorMessage(e));}});
+  const fail=(reason:string,detail:WsDisconnect={kind:"fatal"})=>{if(failed)return;failed=true;onDisconnect(reason,detail);ws.close();};
+  ws.addEventListener("open",()=>{try{if(failed)return;if(tickers.length)ws.send(JSON.stringify({id:1,cmd:"subscribe",params:{channels:["orderbook_delta","trade"],market_tickers:tickers}}));if(includePrivate)ws.send(JSON.stringify({id:2,cmd:"subscribe",params:{channels:KALSHI_PRIVATE_CHANNELS}}));onOpen();}catch(e){fail('Kalshi subscription failed: '+privateErrorMessage(e));}});
   ws.addEventListener("message",wsReceipt<MessageEvent>(includePrivate?"kalshi_private":"kalshi_market",evt=>{let frame:Record<string,unknown>|undefined;try{if(failed)return;frame=socketJson(evt.data);if(frame.type==="error")throw privateSubscriptionError('exchange subscription error',frame.msg);if(includePrivate&&(typeof frame.type!=='string'||!frame.type))throw new Error('missing Kalshi frame type');onFrame(frame);}catch(e){const reason=includePrivate?reportPrivateFrameError('kalshi',frame,e):privateErrorMessage(e);fail("Kalshi stream parse/subscription failure: "+reason);}}));
-  ws.addEventListener("error",evt=>fail("Kalshi stream error"+privateSocketReason(evt)));ws.addEventListener("close",evt=>fail("Kalshi stream closed"+privateSocketReason(evt)));return ws;
+  ws.addEventListener("error",evt=>{const reason="Kalshi stream error"+privateSocketReason(evt);fail(reason,classifyWsError(reason));});ws.addEventListener("close",evt=>fail("Kalshi stream closed"+privateSocketReason(evt),classifyWsClose(evt)));return ws;
 }
 
