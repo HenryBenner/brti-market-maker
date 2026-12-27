@@ -10,7 +10,7 @@ import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
 import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,type HttpError} from '../venues/common.js';
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
-import type {StrategySettings} from '../config/strategy.js';
+import {expiryPauseEnabled,gammaPaused,type GammaPolicy,type StrategySettings} from '../config/strategy.js';
 import {QuoteMotion,inventoryRoom,capQuote} from '../risk/quote-controls.js';
 import {actionTrigger,withActionTrigger,type ActionTrigger} from '../core/action-latency.js';
 
@@ -62,6 +62,10 @@ export class LiveManager{
   private readonly lastFillAt=new Map<string,number>();
   private readonly expiredPositionDeferrals=new Set<string>();
   private motion?:QuoteMotion;private motionMaxBookAge=1500;private minStrategyClip?:QtyInt;private inventoryLimit?:QtyInt;
+  private gammaPolicy?:GammaPolicy;
+  private readonly expiryFair=new Map<string,number>();
+  private readonly fillCooldowns=new Map<string,number>();
+  private readonly pulledFills=new Set<string>();
   private readonly fastInvalidated=new Set<string>();
   private readonly fastTriggers=new Map<string,ActionTrigger>();
   private readonly fair=new Map<string,{value:PriceInt;atMs:number;pricing?:PricingTelemetry}>();private readonly books=new Map<string,BookSnapshot>();
@@ -103,10 +107,42 @@ export class LiveManager{
     return scoped;
   }
   track(contracts:readonly CanonicalContract[]){for(const c of contracts){if(!this.inScope(c.venue,c.marketId)){this.halt('discovered contract outside managed market scope');return;}const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&(prior.id!==c.id||this.transport.readyForQuote&&prior.exchangeIndex!==c.exchangeIndex&&this.registry.active.some(o=>o.contract.venue===c.venue&&o.contract.marketId===c.marketId))){this.halt('contract identity or active exchange shard changed');return;}this.known.set(k,c);}}
-  configureQuoteControls(settings:StrategySettings,maxBookAgeMs:number,minClip?:QtyInt){if(this.armed)throw new Error('quote controls must be configured before bootstrap');this.inventoryLimit=qty(Math.min(settings.maxNetPosition,this.inventoryLimit??settings.maxNetPosition));this.motion=new QuoteMotion(settings);this.motionMaxBookAge=maxBookAgeMs;this.minStrategyClip=minClip;}
+  configureQuoteControls(settings:StrategySettings,maxBookAgeMs:number,minClip?:QtyInt,gamma:Omit<GammaPolicy,'strategy'>={gammaPauseSeconds:60}){if(this.armed)throw new Error('quote controls must be configured before bootstrap');this.inventoryLimit=qty(Math.min(settings.maxNetPosition,this.inventoryLimit??settings.maxNetPosition));this.motion=new QuoteMotion(settings);this.motionMaxBookAge=maxBookAgeMs;this.minStrategyClip=minClip;this.gammaPolicy={gammaPauseSeconds:gamma.gammaPauseSeconds,gammaProtectWings:gamma.gammaProtectWings,strategy:settings};}
   setBook(book:BookSnapshot){this.books.set(marketKey(book.venue,book.marketId),book);this.motion?.book(book);}
   resetBooks(){this.books.clear();this.motion?.resetBooks();}
-  observeUnderlying(source:string,value:number){this.motion?.spot(source,value);}
+  observeUnderlying(source:string,value:number){const now=this.now(),move=this.motion?.spot(source,value,now);if(move){this.ledger.recordAudit('post-move:'+source+':'+now,'post_move_cooldown',now,move);this.report('Post-move quote cooldown '+JSON.stringify(move));}}
+  resetUnderlying(){this.motion?.resetSpots();}
+  private fillCooling(q:Pick<Quote,'contract'|'side'>,now=this.now()){return (this.fillCooldowns.get(q.contract.venue+':'+q.side)??0)>now;}
+  private expiryBlocked(q:Pick<Quote,'contract'>,now=this.now()){
+    const fair=this.expiryFair.get(q.contract.id);return !!this.gammaPolicy&&expiryPauseEnabled(this.gammaPolicy.strategy)&&fair!==undefined&&gammaPaused(this.gammaPolicy,(q.contract.windowEndMs-now)/1000,fair);
+  }
+  /** Keep fair risk separate from the accounting marks: use unrounded model probability. */
+  observeExpiryRisk(c:CanonicalContract,fair:number){
+    if(!expiryPauseEnabled(this.gammaPolicy?.strategy))return;
+    this.expiryFair.set(c.id,fair);
+    if(this.expiryBlocked({contract:c}))this.fastPull(this.registry.active.filter(o=>o.contract.id===c.id),'expiry gamma pause');
+  }
+  private freshQuoteCooling(q:Quote){return this.fillCooling(q)||this.expiryBlocked(q)||this.motion?.postMoveBlocked(this.now())===true;}
+  get defenseCooldowns(){const now=this.now();return {postMoveUntilMs:this.motion?.postMoveCooldownUntil(now),crossVenueFillUntilMs:Object.fromEntries([...this.fillCooldowns].filter(([,until])=>until>now))};}
+  /** Dispatch through the same confirmed, priority cancel path as midpoint/spot motion. */
+  private fastPull(orders:readonly OrderState[],source:string){
+    if(this.halted||!orders.length)return;
+    for(const o of orders){this.fastInvalidated.add(o.clientId);if(!this.fastTriggers.has(o.clientId))this.fastTriggers.set(o.clientId,actionTrigger()??{source,t_ws_recv:null});}
+    void this.cancelMany(orders).catch(e=>this.halt(source+': '+errorDetails(e).message));
+  }
+  private crossVenueFillPull(f:FillEvent){
+    const duration=this.motion?.settings.crossVenueFillPullMs??0,key=this.key(f.venue,f.fillId);
+    // Simulated fills must not trigger a live-only defense. Deduplicate buffered
+    // executions too, so delayed create acknowledgement cannot extend a cooldown.
+    if(!this.risk||!duration||this.halted||this.pulledFills.has(key))return;
+    this.pulledFills.add(key);
+    const targetVenue:Venue=f.venue==='kalshi'?'polymarket-us':'kalshi',now=this.now(),cooldownUntilMs=now+duration;
+    this.fillCooldowns.set(targetVenue+':'+f.side,cooldownUntilMs);
+    const orders=this.registry.active.filter(o=>o.contract.venue===targetVenue&&o.side===f.side&&this.inScope(o.contract.venue,o.contract.marketId));
+    this.fastPull(orders,'cross_venue_fill');
+    const event={triggerVenue:f.venue,triggerMarket:f.marketId,fillId:f.fillId,orderId:f.orderId,targetVenue,side:f.side,cooldownUntilMs,affectedOrders:orders.map(o=>o.clientId)};
+    this.ledger.recordAudit('cross-venue-fill:'+key,'cross_venue_fill_pull',now,event);this.report('Cross-venue fill pull '+JSON.stringify(event));
+  }
   private freshQuoteBooks(q:Quote){
     const now=this.now(),peers=this.contracts.filter(c=>c.id===q.contract.id&&c.venue!==q.contract.venue);
     return [q.contract,...peers].every(c=>{const b=this.books.get(marketKey(c.venue,c.marketId));return !!b&&now>=b.atMs&&now-b.atMs<=this.motionMaxBookAge&&(!b.bids[0]||!b.asks[0]||b.bids[0].price<b.asks[0].price);});
@@ -125,7 +161,10 @@ export class LiveManager{
     for(const id of this.fastTriggers.keys())if(!ids.has(id))this.fastTriggers.delete(id);
     const cancel:OrderState[]=[],audits:{id:string;data:Record<string,unknown>}[]=[];
     for(const o of active){
-      if(this.fastInvalidated.has(o.clientId)||o.status==='CANCEL_PENDING')continue;
+      if(o.status==='CANCEL_PENDING')continue;
+      // A WS acknowledgement may supply an ID before the create HTTP response.
+      // Pull that previously invalidated pending order without waiting for the HTTP ack.
+      if(this.fastInvalidated.has(o.clientId)){if(o.venueOrderId)cancel.push(o);continue;}
       const reason=this.motionReason(o,now);
       if(!reason)continue;
       this.fastInvalidated.add(o.clientId);cancel.push(o);
@@ -198,9 +237,10 @@ export class LiveManager{
     try{
       if(!this.acceptsPrivateMarket(f.venue,f.marketId,f.orderId))return;
       const o=this.registry.byExchange(f.venue,f.orderId);
-      if(!o){if(!this.placing.has(f.venue))throw new Error('unknown private execution');const k=this.key(f.venue,f.orderId),xs=this.bufferedFills.get(k)??[];if(xs.length>=100)throw new Error('private execution buffer overflow');xs.push(f);this.bufferedFills.set(k,xs);return;}
+      if(!o){if(!this.placing.has(f.venue))throw new Error('unknown private execution');const k=this.key(f.venue,f.orderId),xs=this.bufferedFills.get(k)??[];if(xs.length>=100)throw new Error('private execution buffer overflow');xs.push(f);this.bufferedFills.set(k,xs);this.crossVenueFillPull(f);return;}
       if(isTerminal(o)&&o.status!=='FILLED')throw new Error('execution arrived after terminal confirmation');
       if(!this.registry.applyFill(f))return;
+      this.crossVenueFillPull(f);
       const market=marketKey(f.venue,f.marketId),fair=this.fair.get(market);
       if(!this.ledger.recordFill(f,fair?.value??o.price,{contract:o.contract,fairAtMs:fair?.atMs,pricing:fair?.pricing,book:this.books.get(market),quoteCreatedAtMs:o.createdMs}))throw new Error('ledger/OMS duplicate mismatch');
       const amount=notional(o.side==='BID'?o.price:complement(o.price),f.qty);this.capital.fill(o.clientId,amount);
@@ -249,8 +289,9 @@ export class LiveManager{
         this.registry.reduce(o.clientId,obs.remaining,this.now());this.capital.reduce(o.clientId,notional(o.side==='BID'?o.price:complement(o.price),qty(o.remaining-obs.remaining)));this.reducing.delete(o.clientId);
       }
       if(terminal){this.registry.transition(o.clientId,obs.status,this.now());this.capital.release(o.clientId);this.cancelSent.delete(o.clientId);this.reducing.delete(o.clientId);return;}
-      if(o.status==='CANCEL_PENDING'||obs.status==='PENDING'||(o.status==='PARTIAL'&&obs.status==='RESTING'))return;
-      this.registry.transition(o.clientId,obs.status,this.now());
+      if(o.status==='CANCEL_PENDING')return;
+      if(obs.status!=='PENDING'&&!(o.status==='PARTIAL'&&obs.status==='RESTING'))this.registry.transition(o.clientId,obs.status,this.now());
+      if(this.fastInvalidated.has(o.clientId))this.fastPull([this.registry.get(o.clientId)!],'fast_invalidated_ack');
     }catch(e){const detail=errorDetails(e);this.report('Order reconciliation failed '+JSON.stringify({venue:obs.venue,market:obs.marketId,orderId:obs.id,orderStatus:obs.status,...detail}));this.halt(detail.message);}
   }
   private rejectCreate(q:Quote,e:HttpError){
@@ -273,7 +314,7 @@ export class LiveManager{
       // happens before any REST await, so parallel venues and in-flight cancels
       // both count their full remaining size until authoritative fill/terminal state.
       const q=this.inventoryLimit===undefined?candidate:capQuote(candidate,this.inventoryRoom(candidate),this.minStrategyClip??candidate.contract.minimumQty);
-      if(!q||!ready(candidate)||this.motion&&!this.freshQuoteBooks(q)||this.transport.readyForQuote?.(q)===false||(this.transport.paperQuoteCancelLeadMs!==undefined&&!this.beforeCutoff(q))||this.quoteBlocked||!this.capital.reserve(q))continue;
+      if(!q||!ready(candidate)||this.freshQuoteCooling(q)||this.motion&&!this.freshQuoteBooks(q)||this.transport.readyForQuote?.(q)===false||(this.transport.paperQuoteCancelLeadMs!==undefined&&!this.beforeCutoff(q))||this.quoteBlocked||!this.capital.reserve(q))continue;
       try{this.registry.submit([q],this.now());}catch(e){this.capital.release(q.clientId);throw e;}
       this.motion?.capture(q,this.contracts,this.now(),this.motionMaxBookAge);
       quotes.push(q);epochs.set(q.clientId,this.sideEpoch[q.side]);
@@ -298,7 +339,7 @@ export class LiveManager{
       if(failure)throw failure.error;
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
       for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectCreate(q,e);}
-      await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
+      await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.fillCooling(q)||this.expiryBlocked(q)||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
     }catch(e){
       this.report('Order create failed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));
       // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
@@ -376,7 +417,7 @@ export class LiveManager{
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
       const cancel:OrderState[]=[],reductions:{order:OrderState;target:QtyInt}[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));
-        if(!w||w.price!==o.price||o.remaining>this.inventoryRoom(o,o.clientId)||this.quoteBlocked||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
+        if(!w||w.price!==o.price||o.remaining>this.inventoryRoom(o,o.clientId)||this.quoteBlocked||this.fillCooling(o)||this.expiryBlocked(o)||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
         else if(w.qty<o.remaining){
           if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status))reductions.push({order:o,target:w.qty});
           else if(!this.reducing.has(o.clientId))cancel.push(o);

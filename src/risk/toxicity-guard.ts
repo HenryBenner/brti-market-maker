@@ -1,6 +1,7 @@
 import type { Side,Venue } from "../core/types.js";
+import {gammaPaused,type GammaPolicy} from '../config/strategy.js';
 export interface CancelTarget { cancelSide:(side:Side,reason:string)=>Promise<unknown>; cancelAll:(reason:string)=>Promise<unknown>; triggerGroup?:()=>Promise<unknown> }
-export interface GuardConfig { gammaPauseSeconds:number; maxFeedAgeMs:number; halfSpread:number; gammaProtectWings?:boolean }
+export interface GuardConfig extends GammaPolicy { maxFeedAgeMs:number; halfSpread:number; externalGamma?:boolean }
 export class ToxicityGuard{
   private marks=new Map<string,{time:number;fair:number}[]>();
   private last=new Map<string,number>();private disconnected=new Set<Venue>();
@@ -16,7 +17,12 @@ export class ToxicityGuard{
   reset(){if(this.disconnected.size)throw new Error("venues disconnected");this.halted=false;this.marks.clear();this.blocked.clear();this.last.clear();}
   inspect(now:number,fair:number,tau:number,ofiZ:number,depleted:boolean,scope?:string){
     if(this.halted)return;
-    if(tau<=this.cfg.gammaPauseSeconds&&(this.cfg.gammaProtectWings||(fair>0.2&&fair<0.8))){if(scope===undefined)this.halt("peak gamma");else{this.block("BID",now);this.block("ASK",now);}return;}
+    if(gammaPaused(this.cfg,tau,fair)){
+      // Phase 1 handles scoped gamma pauses at the OMS (or replay strategy) so
+      // an unrelated strike/window is not blocked by the global toxicity timer.
+      if(scope!==undefined&&this.cfg.externalGamma)return;
+      if(scope===undefined)this.halt("peak gamma");else{this.block("BID",now);this.block("ASK",now);}return;
+    }
     const key=scope??'default',history=(this.marks.get(key)??[]).filter(m=>now-m.time<=1000),previous=history.find(m=>now-m.time>=250&&now-m.time<=1000)??history.find(m=>now>m.time);
     history.push({time:now,fair});this.marks.set(key,history);
     let side:Side|undefined;

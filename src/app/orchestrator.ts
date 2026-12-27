@@ -3,6 +3,7 @@ import {createInterface} from "node:readline";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
 import {getProfile,type MarketProfile} from "../config/profiles.js";
+import {expiryPauseEnabled,postMoveEnabled,quoteTtlMs} from '../config/strategy.js';
 import {paperSettings,type PaperSettings} from '../config/paper.js';
 import {EventBus} from "../core/event-bus.js";
 import {log} from "../core/logger.js";
@@ -31,7 +32,7 @@ import {StructuralLadderQuoter,structuralSurface} from "../strategy/structural-l
 import {marketKey,type IQuotingStrategy} from "../strategy/interface.js";
 import {kalshiContract,polyContract,matchContracts,type SettlementAttestation} from "../markets/contract-matcher.js";
 import {appendRotatingJsonLine} from "../utils/rotating-jsonl.js";
-import {QuoteMotion,inventoryRoom,capQuote,tickSize} from "../risk/quote-controls.js";
+import {QuoteMotion,inventoryRoom,capQuote,tickSize,spotMicroprice} from "../risk/quote-controls.js";
 
 export type CaptureEvent=ReplayEvent|{kind:"brti";atMs:number;tick:BrtiTick}|{kind:"spot";atMs:number;tick:SpotTick}|{kind:"spotTrade";atMs:number;trade:SpotTrade}|{kind:"disconnect";atMs:number;reason:string};
 const DATA=process.env.DATA_DIR??"data";
@@ -133,21 +134,21 @@ export class PaperEngine{
     for(const v of ["kalshi","polymarket-us"] as const)this.capital.updateBalance(v,profile.capitalCapMicros/2n,profile.capitalCapMicros/2n);
     this.strategy=profile.kinds.includes("UP_DOWN")?new CrossVenueMM():new StructuralLadderQuoter();
     const target={cancelSide:async(side:Side)=>{for(const o of this.sim.open)if(o.side===side)this.sim.cancel(o.id);},cancelAll:async()=>{for(const o of this.sim.open)this.sim.cancel(o.id);}};
-    this.guard=new ToxicityGuard([target],{gammaPauseSeconds:profile.gammaPauseSeconds,gammaProtectWings:profile.gammaProtectWings,maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10_000});
+    this.guard=new ToxicityGuard([target],{gammaPauseSeconds:profile.gammaPauseSeconds,gammaProtectWings:profile.gammaProtectWings,strategy:profile.strategy,externalGamma:expiryPauseEnabled(profile.strategy),maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10_000});
   }
   async step(e:CaptureEvent){
     const now=e.atMs;
     // Replay timer expirations on the simulated clock even if the capture has
     // no intervening feed frames; cancellation latency still applies.
     if(this.motion){
-      const due=this.sim.open.filter(o=>o.cancelAt===undefined).map(o=>({id:o.id,at:(this.registry.get(o.id)?.createdMs??now)+this.motion!.settings.maxQuoteAgeMs})).filter(o=>o.at<now).sort((a,b)=>a.at-b.at);
+      const due=this.sim.open.filter(o=>o.cancelAt===undefined).map(o=>({id:o.id,at:(this.registry.get(o.id)?.createdMs??now)+quoteTtlMs(this.motion!.settings)})).filter(o=>o.at<now).sort((a,b)=>a.at-b.at);
       for(const o of due){this.sim.advance(Math.max(this.sim.nowMs,o.at));this.sim.cancel(o.id);const local=this.registry.get(o.id);if(local&&local.status!=='CANCEL_PENDING')this.registry.transition(o.id,'CANCEL_PENDING',this.sim.nowMs);}
     }
     // A book at the exact activation instant must win over the prior snapshot.
     if(e.kind==='book')this.sim.step(e);else this.sim.advance(now);
     if(e.kind==="disconnect"){this.guard.halt(e.reason);await Promise.resolve();return;}
-    if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);this.motion?.spot('brti-'+e.tick.hz,e.tick.value);if(e.tick.hz===5)this.guard.touch("brti",now);}
-    if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.motion?.spot(e.tick.source,(e.tick.bid+e.tick.ask)/2);this.guard.touch(e.tick.source,now);}
+    if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);this.motion?.spot('brti-'+e.tick.hz,e.tick.value,now);if(e.tick.hz===5)this.guard.touch("brti",now);}
+    if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.motion?.spot(e.tick.source,(e.tick.bid+e.tick.ask)/2,now);if(this.motion&&(this.motion.settings.softQuoteTtlMs>0||postMoveEnabled(this.motion.settings)))this.motion.spot(e.tick.source+'-microprice',spotMicroprice(e.tick),now);this.guard.touch(e.tick.source,now);}
     let latestZ=0;
     if(e.kind==='spotTrade'){this.actualFlow=true;latestZ=this.tradeFlow.get(e.trade.source)!.update(now,e.trade.signedFlow);}
     if(e.kind==="spot"){if(!this.actualFlow)latestZ=this.flow.update(now,e.tick.signedFlow);else latestZ=this.tradeFlow.get(e.tick.source)!.update(now,0);}
@@ -196,6 +197,7 @@ export class PaperEngine{
       if(!w||w.price!==q.price||w.qty!==this.sim.open.find(o=>o.id===q.clientId)?.remaining||o&&this.motion?.reason(o,now)){this.sim.cancel(q.clientId);if(o&&o.status!=="CANCEL_PENDING")this.registry.transition(q.clientId,"CANCEL_PENDING",now);}
     }
     for(const candidate of wanted){
+      if(this.motion?.postMoveBlocked(now))continue;
       const q=this.motion?capQuote(candidate,inventoryRoom(candidate,this.net,this.venueNet,this.registry.active,this.motion.settings.maxNetPosition)):candidate;if(!q)continue;
       if([...this.quotes.values()].some(x=>slot(x)===slot(q)))continue;
       if(!this.capital.reserve(q))continue;

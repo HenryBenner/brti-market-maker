@@ -6,6 +6,7 @@ import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js";
 import {logThrottled} from "../core/logger.js";
 import {cancelLeadMs} from "../config/profiles.js";
+import {gammaPaused} from "../config/strategy.js";
 import {bookMid,blendFair,inventoryRoom,capQuote} from "../risk/quote-controls.js";
 export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   if(ctx.profile.liveClipBounds&&Math.ceil(ctx.profile.clipMin/c.minimumQty)*c.minimumQty>ctx.profile.clipMax){
@@ -15,7 +16,7 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   if(!book||!fair||!c.active||ctx.now<book.atMs||ctx.now-book.atMs>ctx.profile.maxFeedAgeMs||book.bids[0]&&book.asks[0]&&book.bids[0].price>=book.asks[0].price||ctx.now>=c.windowEndMs-ctx.profile.cutoffSeconds*1000-cancelLeadMs(ctx.profile,c.venue)||ctx.now<c.windowStartMs||ctx.halted)return [];
   if(c.venue==="polymarket-us"&&polyMaintenance(ctx.now))return [];
   const tau=(c.windowEndMs-ctx.now)/1000;
-  if(tau<=ctx.profile.gammaPauseSeconds&&(ctx.profile.gammaProtectWings||(fair.probability>.2&&fair.probability<.8)))return [];
+  if(gammaPaused(ctx.profile,tau,fair.probability))return [];
   const net=ctx.netYes.get(c.id)??qty(0),localNet=ctx.venueYes.get(market)??qty(0);
   const settings=ctx.profile.strategy,anchor=blendFair(fair.probability,bookMid(book),settings?.fairMidBlendAlpha??1);
   const centers=quoteCenters(anchor,net,qty(Math.min(ctx.profile.clipMin,settings?.maxNetPosition??ctx.profile.clipMin)),ctx.profile.inventoryGamma,fair.varianceSeconds,ctx.profile.minHalfSpreadInt,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
