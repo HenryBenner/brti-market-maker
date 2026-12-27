@@ -1,15 +1,15 @@
 import { KalshiAuth } from "./auth.js";
 import { requestJson,configuredBucket,rateLimited,HttpError,type RequestPriority } from "../common.js";
-import {KalshiCreateGuard,kalshiCreateTargets} from './create-guard.js';
+import {KalshiCreateGuard,kalshiCreateTargets,kalshiMaxCreateDispatchLagMs} from './create-guard.js';
 import type {BookSnapshot,Quote} from '../../core/types.js';
-import type {LatencyObserver} from '../../core/action-latency.js';
+import {actionClock,actionTrigger,restAction,type LatencyObserver,type CreateActionTiming} from '../../core/action-latency.js';
 export const KALSHI_DEMO={readRest:"https://external-api-read.demo.kalshi.co",writeRest:"https://external-api.demo.kalshi.co",ws:"wss://demo-api.kalshi.co/trade-api/ws/v2"};
 export const KALSHI_PROD={readRest:"https://external-api-read.kalshi.com",writeRest:"https://external-api.kalshi.com",ws:"wss://external-api-ws.kalshi.com/trade-api/ws/v2"};
 export class KalshiClient {
   private readonly reads;private readonly writes;private blocked=false;
   private latency?:LatencyObserver;
   private createGuard?:KalshiCreateGuard;
-  configureCreateGuard(maxBookAgeMs:number,clock=Date.now){this.createGuard=new KalshiCreateGuard(maxBookAgeMs,clock);}
+  configureCreateGuard(maxBookAgeMs:number,clock=Date.now,maxDispatchLagMs=kalshiMaxCreateDispatchLagMs()){this.createGuard=new KalshiCreateGuard(maxBookAgeMs,clock,maxDispatchLagMs);}
   observeBook(book:BookSnapshot){this.createGuard?.observe(book);}
   resetBooks(){this.createGuard?.resetBooks();}
   noteCreateRejected(q:Quote){this.createGuard?.rejectedQuote(q);}
@@ -37,13 +37,18 @@ export class KalshiClient {
     if(!path.startsWith("/trade-api/v2/")) throw new Error("Kalshi path must include V2 prefix");
     if(!["GET","POST","PUT","DELETE"].includes(method))throw new Error("unsupported Kalshi REST method");
     if(method!=="GET"&&!this.allowWrites) throw new Error("Kalshi writes are disabled");
-    const targets=this.createGuard?kalshiCreateTargets(method,path,body):[];
+    const targets=this.createGuard?kalshiCreateTargets(method,path,body):[],trigger=actionTrigger();
+    const timing:CreateActionTiming|undefined=this.latency&&restAction(path,method)==='create'?{t_enqueue:trigger?.t_enqueue??actionClock(),queue_ms:trigger?.create_queue_ms??0,throttle_ms:0}:undefined;
     this.createGuard?.check(targets); // Avoid spending tokens on a known skip.
+    this.createGuard?.checkDispatch(targets,trigger);
     return rateLimited(method==="GET"?this.reads:this.writes,cost,urgent,this.allowWrites&&(method==="GET"||!!urgent),()=>{
       if(this.blocked&&method!=="GET"&&!urgent)throw new Error("Kalshi placements blocked by emergency halt");
-      this.createGuard?.check(targets); // BBO can change while queued in the limiter.
-      return requestJson(this.fetcher,(method==="GET"?this.env.readRest:this.env.writeRest)+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'kalshi',observe:this.latency}:undefined).catch(e=>{if(e instanceof HttpError&&e.status===400&&targets.length)this.createGuard?.rejected400(targets);throw e;});
-    });
+      return requestJson(this.fetcher,(method==="GET"?this.env.readRest:this.env.writeRest)+path,method,this.auth.headers(method,path),body,this.allowWrites&&this.latency?{venue:'kalshi',observe:this.latency,createTiming:timing}:undefined,targets.length?()=>{
+        // The final check is after token wait, signing and JSON serialization.
+        // No fetch or HTTP latency event can occur for a locally skipped create.
+        this.createGuard?.check(targets);this.createGuard?.checkDispatch(targets,trigger);
+      }:undefined).catch(e=>{if(e instanceof HttpError&&e.status===400&&targets.length)this.createGuard?.rejected400(targets);throw e;});
+    },100,undefined,timing?ms=>{timing.throttle_ms+=ms;}:undefined);
   };
   markets(series:string){return this.request("GET","/trade-api/v2/markets?status=open&series_ticker="+encodeURIComponent(series));}
   market(ticker:string){return this.request("GET","/trade-api/v2/markets/"+encodeURIComponent(ticker));}

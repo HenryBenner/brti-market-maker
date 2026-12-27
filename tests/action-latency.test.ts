@@ -25,7 +25,7 @@ test('latency audit reads legacy DBs and reports request percentiles without cou
   const dir=mkdtempSync(join(tmpdir(),'latency-audit-')),path=join(dir,'live.db'),l=new Ledger(path);
   try{assert.deepEqual(latencySummary([path]),[]);for(let i=1;i<=20;i++)l.recordAudit('latency:'+i,'rest_action_latency',1000+i,{venue:'kalshi',action:'cancel',source:'kalshi_market',t_ws_recv:1000,t_send:1000+i,t_ack:1000+3*i,internal_lag_ms:i,network_lag_ms:2*i,batch_size:1,http_status:200});
     l.recordAudit('timeout','rest_action_latency',2000,{venue:'kalshi',action:'cancel',source:'kalshi_market',t_ws_recv:null,t_send:2000,t_ack:null,internal_lag_ms:null,network_lag_ms:null,http_status:null,batch_size:2});
-    const row=latencySummary([path])[0];assert.equal(row.requests,21);assert.equal(row.orders,22);assert.equal(row.no_ack,1);assert.equal(row.internal_p50_ms,10);assert.equal(row.internal_p95_ms,19);assert.equal(row.network_p95_ms,38);assert.equal(row.network_samples,20);
+    const row=latencySummary([path])[0];assert.equal(row.requests,21);assert.equal(row.orders,22);assert.equal(row.no_ack,1);assert.equal(row.internal_p50_ms,10);assert.equal(row.internal_p95_ms,19);assert.equal(row.network_p95_ms,38);assert.equal(row.network_samples,20);assert.equal(row.compute_p50_ms,null);assert.equal(row.throttle_p95_ms,null);
   }finally{l.close();rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -43,4 +43,13 @@ test('REST action latency records actual redacted HTTP error diagnostics, with o
   assert.equal(reports[4].http_status,201);assert.match(reports[4].err,/post only cross/);
   await requestJson(async()=>Response.json({order_id:'accepted'}),url,'POST',{}, {},{venue:'kalshi',observe});
   assert.equal(reports[5].err,'');
+});
+
+test('latency summary reports optional Kalshi create sub-timing percentiles from mixed historical rows',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'create-latency-audit-')),path=join(dir,'live.db'),l=new Ledger(path);
+  try{const base={venue:'kalshi',action:'create',source:'quote_tick:brti',t_ws_recv:1000,t_send:1100,t_ack:1150,internal_lag_ms:100,network_lag_ms:50,batch_size:1,http_status:200};
+    l.recordAudit('old','rest_action_latency',1150,base);
+    l.recordAudit('new','rest_action_latency',1151,{...base,compute_ms:30,throttle_ms:15,queue_ms:40,tick_wait_ms:25,plan_compute_ms:5});
+    const row=latencySummary([path])[0];assert.equal(row.requests,2);assert.equal(row.compute_p50_ms,30);assert.equal(row.throttle_p95_ms,15);assert.equal(row.queue_p50_ms,40);assert.equal(row.tick_wait_p95_ms,25);assert.equal(row.plan_compute_p50_ms,5);
+  }finally{l.close();rmSync(dir,{recursive:true,force:true});}
 });

@@ -39,7 +39,7 @@ import {RestRefreshWatchdog} from './rest-refresh-watchdog.js';
 import {VenueWsRecovery,wsReconnectSettings} from './poly-private-recovery.js';
 import type {WsDisconnect} from '../venues/ws-disconnect.js';
 import {scheduleSocketWarmup} from './socket-warmup.js';
-import {actionTrigger,withActionTrigger,type ActionTrigger,type RestActionLatency} from '../core/action-latency.js';
+import {actionClock,actionTrigger,withActionTrigger,type ActionTrigger,type RestActionLatency} from '../core/action-latency.js';
 const stringify=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x);
 /** Retry only tagged transient read-only settlement failures, never accounting exceptions. */
 export class PaperSettlementRetry{
@@ -278,6 +278,7 @@ export async function runStreaming(live:boolean){
   const maintenancePoll=setInterval(()=>{if(stopping||maintenance.busy)return;void maintenance.poll().then(()=>{if(maintenance.paused){liveReconciled=false;void m.cancelAll('Kalshi maintenance',false);}});},5000);
   const tick=setInterval(()=>{
     if(stopping||inTick)return;inTick=true;
+    const tickStarted=actionClock();
     try{
       const now=Date.now();paper?.step({kind:'clock',atMs:now});fastUsdOfi(now);ledger.markoutSettled(now);
       if(!live&&marketRecovery.pending&&!m.halted&&!m.submitting&&!m.registry.active.length)marketRecovery.confirm(marketRecovery.generation,resyncBooksFresh(),true);
@@ -298,7 +299,7 @@ export async function runStreaming(live:boolean){
         if(lastPauseKey!==undefined){log('Quote readiness restored',{eligibleContracts:plan.eligible.length});lastPauseKey=undefined;}
         if(plan.throttled.size){for(const side of ['BID','ASK'] as const)if([...plan.throttled].some(x=>x.endsWith(':'+side)))void m.cancelSide(side,'toxic flow');}
       }
-      const trigger:ActionTrigger=latestInput?{source:'quote_tick:'+latestInput.source,t_ws_recv:latestInput.t_ws_recv}:{source:'quote_tick',t_ws_recv:null};
+      const trigger:ActionTrigger={...(latestInput?{source:'quote_tick:'+latestInput.source,t_ws_recv:latestInput.t_ws_recv}:{source:'quote_tick',t_ws_recv:null}),...(live?{t_quote_tick_start:tickStarted,t_enqueue:actionClock()}: {})};
       void withActionTrigger(trigger,()=>m.quote(desired,q=>canQuote()&&Date.now()-now<1000&&latestReady&&(!q||!guard.blockedSide(q.side,Date.now())&&desired.some(x=>x.contract.venue===q.contract.venue&&x.contract.marketId===q.contract.marketId&&x.side===q.side&&x.price===q.price&&x.qty===q.qty)))).finally(()=>{inTick=false;});
       // Let the timer keep monitoring while quote operations are pending. The OMS serializes submissions.
       inTick=false;

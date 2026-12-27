@@ -13,7 +13,7 @@ import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 import {KalshiCreateSkipped,type CreateSkipReason} from '../venues/kalshi/create-guard.js';
 import {expiryPauseEnabled,gammaPaused,type GammaPolicy,type StrategySettings} from '../config/strategy.js';
 import {QuoteMotion,inventoryRoom,capQuote} from '../risk/quote-controls.js';
-import {actionTrigger,withActionTrigger,type ActionTrigger} from '../core/action-latency.js';
+import {actionClock,actionTrigger,withActionTrigger,withCreateQueueWait,type ActionTrigger} from '../core/action-latency.js';
 
 export interface BatchPlacementResult {
   accepted:ReadonlyMap<string,string>;
@@ -342,7 +342,7 @@ export class LiveManager{
       const {accepted:ids,rejected,unsent=new Map<string,CreateSkipReason>(),failure}=result;
       const clients=new Set(quotes.map(q=>q.clientId));
       if(new Set(ids.values()).size!==ids.size||[...ids].some(([id,exchange])=>!clients.has(id)||!exchange||rejected.has(id))||[...rejected].some(([id,e])=>!clients.has(id)||!(venue==='kalshi'?isKalshiPostOnlyCross(e,quotes.length>1):isPolyDefiniteDelayCreate(e,quotes.length>1))))throw new Error('ambiguous batch placement');
-      if([...unsent].some(([id,reason])=>venue!=='kalshi'||!clients.has(id)||ids.has(id)||rejected.has(id)||!['skipped_cross_prevented','skipped_stale_book','skipped_400_cooldown'].includes(reason)))throw new Error('invalid locally unsent create result');
+      if([...unsent].some(([id,reason])=>venue!=='kalshi'||!clients.has(id)||ids.has(id)||rejected.has(id)||!['skipped_cross_prevented','skipped_stale_book','skipped_400_cooldown','skipped_stale_dispatch'].includes(reason)))throw new Error('invalid locally unsent create result');
       if(!failure&&ids.size+rejected.size+unsent.size!==quotes.length)throw new Error('missing accepted order ID or definite rejection');
       for(const q of quotes){const id=ids.get(q.clientId);if(id)this.registry.acknowledge(q.clientId,id,this.now());}
       for(const q of quotes){const id=ids.get(q.clientId);if(!id)continue;const k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
@@ -436,16 +436,20 @@ export class LiveManager{
           else if(!this.reducing.has(o.clientId))cancel.push(o);
         } // Keep a smaller same-price resting order rather than losing queue priority to a top-up.
       }
-      if(cancel.length||reductions.length){const cancelling=this.cancelMany(cancel);await Promise.all([cancelling,...reductions.map(x=>this.decrease(x.order,x.target))]);}
+      let cancelBarrierMs=0;
+      if(cancel.length||reductions.length){const started=actionClock(),cancelling=this.cancelMany(cancel);await Promise.all([cancelling,...reductions.map(x=>this.decrease(x.order,x.target))]);cancelBarrierMs=actionClock()-started;}
       // A pending cancellation occupies its slot and may still fill. Never cross it.
       await Promise.all((['kalshi','polymarket-us'] as const).map(async venue=>{
         const eligible=wanted.filter(q=>q.contract.venue===venue);
         const size=this.transport.placeBatch?4:1;
+        // Earlier acknowledged cancels/reductions and serial creates occupy
+        // this tick before the later chunk can enter its own REST limiter.
+        let serialWaitMs=cancelBarrierMs;
         for(let i=0;i<eligible.length;i+=size){
           if(this.quoteBlocked||!ready())break;
           const active=this.registry.active;
           const chunk=eligible.slice(i,i+size).filter(q=>this.beforeCutoff(q)&&ready(q)&&!active.some(o=>slot(o)===slot(q)||(o.contract.venue===q.contract.venue&&o.contract.marketId===q.contract.marketId&&o.side!==q.side&&(q.side==='BID'?q.price>=o.price:q.price<=o.price))));
-          await this.placeMany(chunk,ready);
+          const started=actionClock();await withCreateQueueWait(serialWaitMs,()=>this.placeMany(chunk,ready));serialWaitMs+=actionClock()-started;
         }
       }));
     }catch(e){const detail=errorDetails(e);this.report('Quote invariant failed '+JSON.stringify(detail));this.halt(detail.message);}finally{this.busy=false;}

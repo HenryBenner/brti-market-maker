@@ -1,9 +1,14 @@
 import {parsePrice,type PriceInt} from '../../core/fixed-point.js';
+import {actionClock,type ActionTrigger} from '../../core/action-latency.js';
 import type {BookSnapshot,Quote,Side} from '../../core/types.js';
 import {array,object,string} from '../common.js';
 
 const ROOT='/trade-api/v2/portfolio/events/orders',COOLDOWN_MS=250;
-export type CreateSkipReason='skipped_cross_prevented'|'skipped_stale_book'|'skipped_400_cooldown';
+export type CreateSkipReason='skipped_cross_prevented'|'skipped_stale_book'|'skipped_400_cooldown'|'skipped_stale_dispatch';
+export function kalshiMaxCreateDispatchLagMs(env:NodeJS.ProcessEnv=process.env){
+  const raw=env.KALSHI_MAX_CREATE_DISPATCH_LAG_MS,n=raw===undefined||raw===''?0:Number(raw);
+  if(!Number.isSafeInteger(n)||n<0)throw new Error('invalid KALSHI_MAX_CREATE_DISPATCH_LAG_MS');return n;
+}
 type Target={clientId:string;market:string;side:Side;price:PriceInt};
 /** This exception can only be produced before fetch. Its IDs are known unsent,
  * not venue rejections or ambiguous writes. The transport may send other rows. */
@@ -27,11 +32,19 @@ type Rejection={until:number;bbo:string|undefined};
 export class KalshiCreateGuard{
   private books=new Map<string,BookSnapshot>();
   private rejected=new Map<string,Map<string,Rejection>>();
-  private counts:Record<CreateSkipReason,number>={skipped_cross_prevented:0,skipped_stale_book:0,skipped_400_cooldown:0};
-  constructor(private readonly maxBookAgeMs:number,private readonly clock=Date.now){
+  private counts:Record<CreateSkipReason,number>={skipped_cross_prevented:0,skipped_stale_book:0,skipped_400_cooldown:0,skipped_stale_dispatch:0};
+  constructor(private readonly maxBookAgeMs:number,private readonly clock=Date.now,private readonly maxDispatchLagMs=0){
     if(!Number.isSafeInteger(maxBookAgeMs)||maxBookAgeMs<=0)throw new Error('invalid Kalshi create guard book age');
+    if(!Number.isSafeInteger(maxDispatchLagMs)||maxDispatchLagMs<0)throw new Error('invalid KALSHI_MAX_CREATE_DISPATCH_LAG_MS');
   }
-  get diagnostics(){return {...this.counts};}
+  get diagnostics(){return {...this.counts,max_create_dispatch_lag_ms:this.maxDispatchLagMs};}
+  /** The WS timestamp and actionClock share a monotonic epoch. Only quote-tick
+   * post-only creates are subject to this optional ceiling, never cancels. */
+  checkDispatch(targets:readonly Target[],trigger:ActionTrigger|undefined,now?:number){
+    if(!targets.length||!this.maxDispatchLagMs||!trigger?.source.startsWith('quote_tick:')||trigger.t_ws_recv===null||!Number.isFinite(trigger.t_ws_recv)||(now??actionClock())-trigger.t_ws_recv<=this.maxDispatchLagMs)return;
+    const unsent=new Map<string,CreateSkipReason>(targets.map(q=>[q.clientId,'skipped_stale_dispatch']));this.counts.skipped_stale_dispatch+=unsent.size;
+    throw new KalshiCreateSkipped(unsent);
+  }
   observe(book:BookSnapshot){
     if(book.venue!=='kalshi')return;
     this.books.set(book.marketId,book);

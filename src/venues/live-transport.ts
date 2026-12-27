@@ -1,3 +1,4 @@
+import {actionClock,withCreateQueueWait} from '../core/action-latency.js';
 import {strategySettings} from '../config/strategy.js';
 import {qty,parseQty,type QtyInt} from '../core/fixed-point.js';
 import type {CanonicalContract,Quote,Venue} from '../core/types.js';
@@ -83,11 +84,12 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
         const byShard=new Map<number,Quote[]>(),accepted=new Map<string,string>(),rejected=new Map<string,HttpError>(),unsent=new Map<string,CreateSkipReason>();
         const result:BatchPlacementResult={accepted,rejected,unsent};
         for(const q of quotes){const index=q.contract.exchangeIndex!,xs=byShard.get(index)??[];xs.push(q);byShard.set(index,xs);}
+        let serialWaitMs=0;
         for(const xs of byShard.values())for(let i=0;i<xs.length;i+=k.createBatchSize){
           let chunk=xs.slice(i,i+k.createBatchSize);
-          while(chunk.length)try{
+          while(chunk.length){const started=actionClock();try{
             for(const q of chunk)check(q);
-            const rows=array(object(await executor(chunk[0]).batchCreate(chunk)).orders).map(object);
+            const rows=array(object(await withCreateQueueWait(serialWaitMs,()=>executor(chunk[0]).batchCreate(chunk))).orders).map(object);
             const seen=new Set<string>(),chunkIds=new Map<string,string>(),chunkRejected=new Map<string,HttpError>();
             let failure:{error:unknown}|undefined;
             for(const row of rows){
@@ -120,7 +122,7 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
               chunk=chunk.filter(q=>!error.unsent.has(q.clientId));continue;
             }
             log('Kalshi batch create failed',{venue,markets:chunk.map(q=>q.contract.marketId),...errorDetails(error)});return {...result,failure:{error}};
-          }
+          }finally{serialWaitMs+=actionClock()-started;}}
         }
         return result;
       }

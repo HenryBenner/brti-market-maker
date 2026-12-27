@@ -2,7 +2,7 @@ import { createPrivateKey,sign,type KeyObject } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {Agent} from 'undici';
-import {actionClock,actionLatency,actionTrigger,restAction,type LatencyObserver,type RestActionLatency} from '../core/action-latency.js';
+import {actionClock,actionLatency,actionTrigger,restAction,type LatencyObserver,type RestActionLatency,type CreateActionTiming} from '../core/action-latency.js';
 /** A single persistent pool per origin, shared by both venue clients. */
 export const restDispatcher=new Agent({keepAliveTimeout:30_000,keepAliveMaxTimeout:60_000,connections:10,pipelining:1});
 export function edKey(secret: string): KeyObject {
@@ -122,27 +122,29 @@ export function rateLimitDelay(headers:Headers,now=Date.now()):number|undefined{
   const delay=(raw:string|null,allowDate:boolean)=>{if(raw===null)return undefined;const n=Number(raw);if(Number.isFinite(n)&&n>=0)return Math.max(0,n>1e12?n-now:n>1e9?n*1000-now:n*1000);if(allowDate){const t=Date.parse(raw);if(Number.isFinite(t))return Math.max(0,t-now);}return undefined;};
   const a=delay(retry,true),b=delay(reset,false);return a===undefined?b:b===undefined?a:Math.max(a,b);
 }
-export async function rateLimited(bucket:TokenBucket,cost:number,priority:RequestPriority,retry429:boolean,send:()=>Promise<unknown>,baseBackoffMs=100,shouldBackoff:(e:HttpError)=>boolean=()=>true){
+export async function rateLimited(bucket:TokenBucket,cost:number,priority:RequestPriority,retry429:boolean,send:()=>Promise<unknown>,baseBackoffMs=100,shouldBackoff:(e:HttpError)=>boolean=()=>true,onWait?:(ms:number)=>void){
   const signal=readDeadline.getStore();
   for(let attempt=0;;attempt++){
     signal?.throwIfAborted();
-    if(!bucket.tryTake(cost,priority))await bucket.take(cost,priority,signal);
+    if(!bucket.tryTake(cost,priority)){const started=onWait?actionClock():0;await bucket.take(cost,priority,signal);onWait?.(actionClock()-started);}
     signal?.throwIfAborted();
     try{return await send();}catch(e){
       if(!retry429||!(e instanceof HttpError)||e.status!==429||attempt>=2||!shouldBackoff(e))throw e;
       const delay=Math.max(baseBackoffMs*2**attempt,e.retryAfterMs??0);if(delay>5000)throw e;
-      await sleep(delay,undefined,{signal});
+      const started=onWait?actionClock():0;await sleep(delay,undefined,{signal});onWait?.(actionClock()-started);
     }
   }
 }
-export async function requestJson(fetcher:typeof fetch,url:string,method:string,headers:Record<string,string>,body?:unknown,telemetry?:{venue:RestActionLatency['venue'];observe:LatencyObserver}):Promise<unknown>{
+export async function requestJson(fetcher:typeof fetch,url:string,method:string,headers:Record<string,string>,body?:unknown,telemetry?:{venue:RestActionLatency['venue'];observe:LatencyObserver;createTiming?:CreateActionTiming},beforeDispatch?:()=>void):Promise<unknown>{
   const options:RequestInit&{dispatcher:Agent}={method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:method==="GET"?(readDeadline.getStore()??AbortSignal.timeout(8000)):AbortSignal.timeout(8000),dispatcher:restDispatcher};
   const path=new URL(url).pathname;
   const action=telemetry?restAction(path,method):undefined,trigger=action?actionTrigger():undefined;
   let result:Response;
+  // Proven local skips occur outside the HTTP try/catch and generate no HTTP attempt.
+  beforeDispatch?.();
   const sent=actionClock();
-  try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null,redactDiagnosticText(errorDetails(e).message)));throw e;}
-  const ack=actionClock(),observe=(err='')=>{if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status,err));};
+  try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null,redactDiagnosticText(errorDetails(e).message),telemetry.createTiming));throw e;}
+  const ack=actionClock(),observe=(err='')=>{if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status,err,telemetry.createTiming));};
   if(!result.ok||(path==='/trade-api/v2/exchange/status'&&result.status!==200)||(method==='POST'&&path==='/trade-api/v2/portfolio/events/orders/batched'&&result.status!==201)){
     let code:string|undefined,details:string|undefined,message:string|undefined,simpleError=false,rawText='';
     try{rawText=await result.text();const raw=object(JSON.parse(rawText)),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;const errorFields=new Set(['status','statusCode','code','message','details','error']),plain=(x:Record<string,unknown>,outer=false)=>Object.entries(x).every(([k,v])=>errorFields.has(k)&&(v==null||typeof v==='string'||typeof v==='number'&&(!['status','statusCode'].includes(k)||v===result.status)||outer&&k==='error'&&v===e));simpleError=plain(raw,true)&&plain(e);if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')message=e.message;else if(typeof e.error==='string')message=e.error;if(typeof e.details==='string')details=e.details;}catch{/* status alone is authoritative */}
