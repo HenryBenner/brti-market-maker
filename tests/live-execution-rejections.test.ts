@@ -113,7 +113,8 @@ test('mixed Kalshi batch keeps accepted order and releases only definite post-on
   const before=h.manager.capital.available('kalshi');await h.manager.quote([bid,ask],()=>true);
   assert(!h.manager.halted);assert.equal(h.counts().creates,1);assert.equal(h.counts().emergencies,0);
   assert.equal(h.manager.registry.get('bid')?.venueOrderId,'accepted-bid');assert.equal(h.manager.registry.get('ask')?.status,'REJECTED');
-  assert.equal(h.manager.registry.active.length,1);assert.equal(h.manager.capital.available('kalshi'),before-h.manager.capital.cost(bid));
+  const accepted=h.manager.registry.get('bid')!;assert.equal(accepted.qty,h.manager.transport.maxNetPosition);
+  assert.equal(h.manager.registry.active.length,1);assert.equal(h.manager.capital.available('kalshi'),before-h.manager.capital.cost(accepted));
   h.manager.onOrder(rejected(ask));assert(!h.manager.halted);
 });
 test('ambiguous batch row halts while preserving known accepted IDs for emergency cancellation',async t=>{
