@@ -14,7 +14,7 @@ export function wsReceipt<T>(source:string,handler:(event:T)=>void):(event:T)=>v
 export interface RestActionLatency{
   venue:'kalshi'|'polymarket-us';action:string;method:string;path:string;source:string;
   t_ws_recv:number|null;t_send:number;t_ack:number|null;internal_lag_ms:number|null;network_lag_ms:number|null;
-  http_status:number|null;batch_size:number;orders:OrderActionRef[];
+  http_status:number|null;batch_size:number;orders:OrderActionRef[];err:string;
 }
 export type LatencyObserver=(event:RestActionLatency)=>void;
 function orderItems(body:unknown,path:string){
@@ -32,7 +32,7 @@ export function restAction(path:string,method:string){
   if(method==='POST'&&(path.endsWith('/orders')||path.endsWith('/orders/batched')))return 'create';
   return undefined;
 }
-export function actionLatency(venue:RestActionLatency['venue'],action:string,path:string,method:string,body:unknown,trigger:ActionTrigger|undefined,send:number,ack:number|null,status:number|null):RestActionLatency{
+export function actionLatency(venue:RestActionLatency['venue'],action:string,path:string,method:string,body:unknown,trigger:ActionTrigger|undefined,send:number,ack:number|null,status:number|null,err=''):RestActionLatency{
   const orders=action.startsWith('group_')?[]:trigger?.orders??orderItems(body,path),received=trigger?.t_ws_recv??null;
-  return {venue,action,method,path,source:trigger?.source??'non_ws',t_ws_recv:received,t_send:send,t_ack:ack,internal_lag_ms:received===null?null:send-received,network_lag_ms:ack===null?null:ack-send,http_status:status,batch_size:orders.length,orders};
+  return {venue,action,method,path,source:trigger?.source??'non_ws',t_ws_recv:received,t_send:send,t_ack:ack,internal_lag_ms:received===null?null:send-received,network_lag_ms:ack===null?null:ack-send,http_status:status,batch_size:orders.length,orders,err};
 }

@@ -141,14 +141,33 @@ export async function requestJson(fetcher:typeof fetch,url:string,method:string,
   const action=telemetry?restAction(path,method):undefined,trigger=action?actionTrigger():undefined;
   let result:Response;
   const sent=actionClock();
-  try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null));throw e;}
-  const ack=actionClock();if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status));
+  try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null,redactDiagnosticText(errorDetails(e).message)));throw e;}
+  const ack=actionClock(),observe=(err='')=>{if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status,err));};
   if(!result.ok||(path==='/trade-api/v2/exchange/status'&&result.status!==200)||(method==='POST'&&path==='/trade-api/v2/portfolio/events/orders/batched'&&result.status!==201)){
-    let code:string|undefined,details:string|undefined,message:string|undefined,simpleError=false;
-    try{const raw=object(await result.json()),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;const errorFields=new Set(['status','statusCode','code','message','details','error']),plain=(x:Record<string,unknown>,outer=false)=>Object.entries(x).every(([k,v])=>errorFields.has(k)&&(v==null||typeof v==='string'||typeof v==='number'&&(!['status','statusCode'].includes(k)||v===result.status)||outer&&k==='error'&&v===e));simpleError=plain(raw,true)&&plain(e);if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')message=e.message;else if(typeof e.error==='string')message=e.error;if(typeof e.details==='string')details=e.details;}catch{/* status alone is authoritative */}
+    let code:string|undefined,details:string|undefined,message:string|undefined,simpleError=false,rawText='';
+    try{rawText=await result.text();const raw=object(JSON.parse(rawText)),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;const errorFields=new Set(['status','statusCode','code','message','details','error']),plain=(x:Record<string,unknown>,outer=false)=>Object.entries(x).every(([k,v])=>errorFields.has(k)&&(v==null||typeof v==='string'||typeof v==='number'&&(!['status','statusCode'].includes(k)||v===result.status)||outer&&k==='error'&&v===e));simpleError=plain(raw,true)&&plain(e);if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')message=e.message;else if(typeof e.error==='string')message=e.error;if(typeof e.details==='string')details=e.details;}catch{/* status alone is authoritative */}
+    // Keep the HTTP acknowledgement clock at header receipt; body parsing must
+    // not inflate measured network latency. Prefer allowlisted exchange diagnostics.
+    observe(redactDiagnosticText(code!==undefined||details!==undefined||message!==undefined?JSON.stringify({code,message,details}):rawText||('HTTP '+result.status+' (empty/unavailable error body)')));
     throw new HttpError(result.status,method,new URL(url).pathname,rateLimitDelay(result.headers),code,details,message,simpleError);
   }
-  const text=await result.text();return text?JSON.parse(text):null;
+  let diagnostic='';
+  try{
+    const text=await result.text(),raw=text?JSON.parse(text):null;
+    // Kalshi batch creates may return 201 with individual rejected rows. Retain
+    // their error codes/details as well, without mislabeling the HTTP status.
+    if(action==='create'&&telemetry?.venue==='kalshi'&&path.endsWith('/batched')&&raw&&Array.isArray(raw.orders)){
+      const errors=raw.orders.flatMap((row:unknown)=>{
+        if(!row||typeof row!=='object')return [];
+        const x=row as Record<string,unknown>,e=x.error;if(!e||typeof e!=='object')return [];
+        const y=e as Record<string,unknown>,str=(v:unknown)=>typeof v==='string'?v:undefined;
+        return [{client_order_id:str(x.client_order_id),code:str(y.code),message:str(y.message),details:str(y.details)}];
+      });
+      if(errors.length)diagnostic=redactDiagnosticText(JSON.stringify(errors));
+    }
+    return raw;
+  }catch(e){diagnostic=redactDiagnosticText('response body read/parse failed: '+(e instanceof SyntaxError?'invalid JSON':errorDetails(e).message));throw e;}
+  finally{observe(diagnostic);}
 }
 export function object(v:unknown):Record<string,unknown>{if(!v||typeof v!=="object"||Array.isArray(v))throw new Error("expected object");return v as Record<string,unknown>;}
 export function string(v:unknown):string{if(typeof v!=="string"||!v)throw new Error("expected string");return v;}

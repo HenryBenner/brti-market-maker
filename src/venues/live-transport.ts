@@ -4,6 +4,7 @@ import type {CanonicalContract,Quote,Venue} from '../core/types.js';
 import type {LiveTransport,BatchPlacementResult} from '../oms/live-manager.js';
 import {array,object,string,decimal,HttpError,errorDetails,sleepMs,type RequestPriority} from './common.js';
 import {KalshiExecutor,isKalshiPostOnlyCross} from './kalshi/executor.js';
+import {KalshiCreateSkipped,type CreateSkipReason} from './kalshi/create-guard.js';
 import type {KalshiClient} from './kalshi/client.js';
 import {PolyExecutor} from './polymarket-us/executor.js';
 import type {PolyClient} from './polymarket-us/client.js';
@@ -79,19 +80,19 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
     async placeBatch(venue,quotes){
       for(const q of quotes)check(q);
       if(venue==='kalshi'){
-        const byShard=new Map<number,Quote[]>(),accepted=new Map<string,string>(),rejected=new Map<string,HttpError>();
-        const result:BatchPlacementResult={accepted,rejected};
+        const byShard=new Map<number,Quote[]>(),accepted=new Map<string,string>(),rejected=new Map<string,HttpError>(),unsent=new Map<string,CreateSkipReason>();
+        const result:BatchPlacementResult={accepted,rejected,unsent};
         for(const q of quotes){const index=q.contract.exchangeIndex!,xs=byShard.get(index)??[];xs.push(q);byShard.set(index,xs);}
         for(const xs of byShard.values())for(let i=0;i<xs.length;i+=k.createBatchSize){
-          const chunk=xs.slice(i,i+k.createBatchSize);
-          try{
+          let chunk=xs.slice(i,i+k.createBatchSize);
+          while(chunk.length)try{
             for(const q of chunk)check(q);
             const rows=array(object(await executor(chunk[0]).batchCreate(chunk)).orders).map(object);
             const seen=new Set<string>(),chunkIds=new Map<string,string>(),chunkRejected=new Map<string,HttpError>();
             let failure:{error:unknown}|undefined;
             for(const row of rows){
               const client=string(row.client_order_id),q=chunk.find(q=>q.clientId===client);
-              if(!q||seen.has(client)||accepted.has(client)||rejected.has(client))throw new Error('unmatched or duplicate Kalshi batch response');
+              if(!q||seen.has(client)||accepted.has(client)||rejected.has(client)||unsent.has(client))throw new Error('unmatched or duplicate Kalshi batch response');
               seen.add(client);
               if(row.error!=null){
                 const e=object(row.error),error=new HttpError(201,'POST','/trade-api/v2/portfolio/events/orders/batched',undefined,typeof e.code==='string'?e.code:undefined,typeof e.details==='string'?e.details:undefined,typeof e.message==='string'?e.message:undefined);
@@ -107,9 +108,19 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
             if(seen.size!==chunk.length)throw new Error('incomplete Kalshi batch create response');
             // Only publish structurally validated rows; no further creates after an ambiguous entry.
             for(const [client,id] of chunkIds)accepted.set(client,id);
-            for(const [client,error] of chunkRejected)rejected.set(client,error);
+            for(const [client,error] of chunkRejected){rejected.set(client,error);k.noteCreateRejected?.(chunk.find(q=>q.clientId===client)!);}
             if(failure)return {...result,failure};
-          }catch(error){log('Kalshi batch create failed',{venue,markets:chunk.map(q=>q.contract.marketId),...errorDetails(error)});return {...result,failure:{error}};}
+            break;
+          }catch(error){
+            // No fetch occurred for ANY member of this chunk. Remove only the
+            // blocked rows, then recheck the remaining rows at dispatch. Each
+            // iteration removes at least one row, so this is bounded by batch size.
+            if(error instanceof KalshiCreateSkipped&&error.unsent.size&&[...error.unsent.keys()].every(id=>chunk.some(q=>q.clientId===id))){
+              for(const [id,reason] of error.unsent)unsent.set(id,reason);
+              chunk=chunk.filter(q=>!error.unsent.has(q.clientId));continue;
+            }
+            log('Kalshi batch create failed',{venue,markets:chunk.map(q=>q.contract.marketId),...errorDetails(error)});return {...result,failure:{error}};
+          }
         }
         return result;
       }

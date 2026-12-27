@@ -28,3 +28,19 @@ test('latency audit reads legacy DBs and reports request percentiles without cou
     const row=latencySummary([path])[0];assert.equal(row.requests,21);assert.equal(row.orders,22);assert.equal(row.no_ack,1);assert.equal(row.internal_p50_ms,10);assert.equal(row.internal_p95_ms,19);assert.equal(row.network_p95_ms,38);assert.equal(row.network_samples,20);
   }finally{l.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('REST action latency records actual redacted HTTP error diagnostics, with original status and ack clock',async()=>{
+  const reports:RestActionLatency[]=[],observe=(event:RestActionLatency)=>reports.push(event),url='https://test/trade-api/v2/portfolio/events/orders';
+  for(const [status,body] of [[400,JSON.stringify({error:{code:'invalid_order',message:'invalid order',details:'post only cross'}})],[403,JSON.stringify({error:{code:'insufficient_balance',message:'token=secret123'}})],[503,'temporarily unavailable '+ 'x'.repeat(3000)],[429,'']] as const){
+    await assert.rejects(requestJson(async()=>new Response(body,{status}),url,'POST',{}, {},{venue:'kalshi',observe}));
+  }
+  assert.deepEqual(reports.map(x=>x.http_status),[400,403,503,429]);
+  assert.match(reports[0].err,/invalid_order.*post only cross/);
+  assert.match(reports[1].err,/insufficient_balance/);assert(!reports[1].err.includes('secret123'));
+  assert.match(reports[2].err,/temporarily unavailable/);assert(reports[2].err.length<=2048);
+  assert.match(reports[3].err,/HTTP 429/);assert(reports.every(x=>x.t_ack!==null&&x.network_lag_ms===x.t_ack-x.t_send));
+  await requestJson(async()=>Response.json({orders:[{client_order_id:'q',error:{code:'invalid_order',details:'post only cross'}}]},{status:201}),url+'/batched','POST',{}, {orders:[]},{venue:'kalshi',observe});
+  assert.equal(reports[4].http_status,201);assert.match(reports[4].err,/post only cross/);
+  await requestJson(async()=>Response.json({order_id:'accepted'}),url,'POST',{}, {},{venue:'kalshi',observe});
+  assert.equal(reports[5].err,'');
+});

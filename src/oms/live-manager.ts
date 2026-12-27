@@ -10,6 +10,7 @@ import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
 import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,type HttpError} from '../venues/common.js';
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
+import {KalshiCreateSkipped,type CreateSkipReason} from '../venues/kalshi/create-guard.js';
 import {expiryPauseEnabled,gammaPaused,type GammaPolicy,type StrategySettings} from '../config/strategy.js';
 import {QuoteMotion,inventoryRoom,capQuote} from '../risk/quote-controls.js';
 import {actionTrigger,withActionTrigger,type ActionTrigger} from '../core/action-latency.js';
@@ -17,6 +18,7 @@ import {actionTrigger,withActionTrigger,type ActionTrigger} from '../core/action
 export interface BatchPlacementResult {
   accepted:ReadonlyMap<string,string>;
   rejected:ReadonlyMap<string,HttpError>;
+  unsent?:ReadonlyMap<string,CreateSkipReason>;
   failure?:{error:unknown};
 }
 export interface LiveTransport {
@@ -75,7 +77,7 @@ export class LiveManager{
   private readonly unknownObs=new Map<string,OrderObservation>();private readonly placing=new Set<Venue>();private readonly cancelling=new Map<string,Promise<unknown>>();
   private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
   private readonly sideEpoch:Record<Side,number>={BID:0,ASK:0};
-  private readonly definiteRejected=new Set<string>();private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
+  private readonly definiteRejected=new Set<string>();private readonly locallyUnsent=new Set<string>();private readonly seen=new Set<string>();private readonly initial=new Map<Venue,bigint>();private readonly settled=new Set<string>();
   private readonly sharedVenues=new Set<Venue>();
   private readonly scopedDiscrepancies=new Map<Venue,bigint>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
@@ -258,6 +260,7 @@ export class LiveManager{
   onOrder(obs:OrderObservation){
     try{
       if(!this.acceptsPrivateMarket(obs.venue,obs.marketId,obs.id,obs.clientId))return;
+      if(obs.clientId&&this.locallyUnsent.has(obs.clientId))throw new Error('unexpected exchange observation for locally unsent create');
       if(obs.venue==='polymarket-us'&&obs.executionType==='EXECUTION_TYPE_REPLACE')throw new Error('unexpected PolyUS replacement: modify disabled; retaining reservation');
       let o=this.registry.byExchange(obs.venue,obs.id);
       if(!o&&obs.clientId){const local=this.registry.get(obs.clientId);if(local&&local.contract.venue===obs.venue&&local.contract.marketId===obs.marketId){this.registry.acknowledge(local.clientId,obs.id,this.now());o=this.registry.get(local.clientId);}}
@@ -303,6 +306,14 @@ export class LiveManager{
     this.capital.release(q.clientId);
     this.report((q.contract.venue==='kalshi'?'Post-only quote rejected; skipping ':'PolyUS processing delay rejected quote; skipping until fresh quote tick ')+JSON.stringify({venue:q.contract.venue,market:q.contract.marketId,price:q.price,clientId:q.clientId,...errorDetails(e)}));
   }
+  private rejectUnsent(q:Quote,reason:CreateSkipReason){
+    const o=this.registry.get(q.clientId)!;
+    // No HTTP request was dispatched. Any exchange acknowledgement whatsoever
+    // contradicts that proof and must not be treated as a normal rejection.
+    if(o.venueOrderId||o.filled!==0||!['PENDING','CANCEL_PENDING'].includes(o.status))throw new Error('locally unsent create contradicts private order activity');
+    this.locallyUnsent.add(q.clientId);this.registry.transition(q.clientId,'REJECTED',this.now());this.capital.release(q.clientId);
+    this.ledger.recordAudit('create-skip:'+q.clientId,'create_skipped',this.now(),{venue:q.contract.venue,market:q.contract.marketId,side:q.side,price:q.price,clientId:q.clientId,reason});
+  }
   private inventoryRoom(q:Pick<Quote,'contract'|'side'>,excludeClientId?:string){
     return this.inventoryLimit===undefined?Infinity:inventoryRoom(q,this.net,this.venueNet,this.registry.active.filter(o=>o.clientId!==excludeClientId),this.inventoryLimit);
   }
@@ -326,15 +337,17 @@ export class LiveManager{
       else{
         const q=quotes[0];
         try{result={accepted:new Map([[q.clientId,await this.transport.place(q)]]),rejected:new Map()};}
-        catch(e){if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
+        catch(e){if(venue==='kalshi'&&e instanceof KalshiCreateSkipped)result={accepted:new Map(),rejected:new Map(),unsent:e.unsent};else if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
       }
-      const {accepted:ids,rejected,failure}=result;
+      const {accepted:ids,rejected,unsent=new Map<string,CreateSkipReason>(),failure}=result;
       const clients=new Set(quotes.map(q=>q.clientId));
       if(new Set(ids.values()).size!==ids.size||[...ids].some(([id,exchange])=>!clients.has(id)||!exchange||rejected.has(id))||[...rejected].some(([id,e])=>!clients.has(id)||!(venue==='kalshi'?isKalshiPostOnlyCross(e,quotes.length>1):isPolyDefiniteDelayCreate(e,quotes.length>1))))throw new Error('ambiguous batch placement');
-      if(!failure&&ids.size+rejected.size!==quotes.length)throw new Error('missing accepted order ID or definite rejection');
+      if([...unsent].some(([id,reason])=>venue!=='kalshi'||!clients.has(id)||ids.has(id)||rejected.has(id)||!['skipped_cross_prevented','skipped_stale_book','skipped_400_cooldown'].includes(reason)))throw new Error('invalid locally unsent create result');
+      if(!failure&&ids.size+rejected.size+unsent.size!==quotes.length)throw new Error('missing accepted order ID or definite rejection');
       for(const q of quotes){const id=ids.get(q.clientId);if(id)this.registry.acknowledge(q.clientId,id,this.now());}
       for(const q of quotes){const id=ids.get(q.clientId);if(!id)continue;const k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);
         const obs=this.unknownObs.get(k);this.unknownObs.delete(k);if(obs)this.onOrder(obs);}
+      for(const q of quotes){const reason=unsent.get(q.clientId);if(reason)this.rejectUnsent(q,reason);}
       // Preserve accepted IDs before halting a partially ambiguous batch.
       if(failure)throw failure.error;
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
