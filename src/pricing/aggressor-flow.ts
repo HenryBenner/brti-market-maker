@@ -9,15 +9,21 @@ export function aggressorSources(value=process.env.AGGRESSOR_SOURCES):AggressorS
   if(!sources.length||sources.some(s=>!['coinbase','kraken','binance'].includes(s)))throw new Error('invalid AGGRESSOR_SOURCES');
   return sources as AggressorSource[];
 }
-export interface SpotTrade {source:AggressorSource;atMs:number;id:string;signedFlow:number}
+export interface SpotTrade {source:AggressorSource;atMs:number;id:string;signedFlow:number;signedUsd?:number}
+function signedNotional(raw:unknown,flow:number){
+  // Older captures did not carry price. Never substitute size or a guessed spot price.
+  if(raw===undefined||raw===null)return undefined;
+  const p=typeof raw==='number'||typeof raw==='string'&&raw.trim()?Number(raw):NaN;
+  const usd=p*flow;if(!Number.isFinite(usd)||p<=0)throw new Error('invalid aggressive trade price');return usd;
+}
 export function parseAggressors(source:SpotTrade['source'],raw:unknown,atMs:number):SpotTrade[]{
   const f=object(raw);
   if(source==='coinbase'&&f.channel==='market_trades')return array(f.events).flatMap(x=>{
-    const event=object(x);if(event.type!=='update')return [];return array(event.trades).map(t=>{const trade=object(t),size=Number(trade.size);if(!Number.isFinite(size)||size<=0||!['BUY','SELL'].includes(String(trade.side))||!trade.trade_id)throw new Error('invalid Coinbase trade');return {source,atMs,id:String(trade.trade_id),signedFlow:trade.side==='SELL'?size:-size};});
+    const event=object(x);if(event.type!=='update')return [];return array(event.trades).map(t=>{const trade=object(t),size=Number(trade.size);if(!Number.isFinite(size)||size<=0||!['BUY','SELL'].includes(String(trade.side))||!trade.trade_id)throw new Error('invalid Coinbase trade');const signedFlow=trade.side==='SELL'?size:-size;return {source,atMs,id:String(trade.trade_id),signedFlow,signedUsd:signedNotional(trade.price,signedFlow)};});
   });
   if(source==='kraken'&&f.channel==='trade'&&f.type==='update')return array(f.data).map(t=>{
     const trade=object(t),size=Number(trade.qty);if(!Number.isFinite(size)||size<=0||!['buy','sell'].includes(String(trade.side))||trade.trade_id===undefined)throw new Error('invalid Kraken trade');
-    return {source,atMs,id:String(trade.trade_id),signedFlow:trade.side==='buy'?size:-size};
+    const signedFlow=trade.side==='buy'?size:-size;return {source,atMs,id:String(trade.trade_id),signedFlow,signedUsd:signedNotional(trade.price,signedFlow)};
   });
   if(source==='binance'&&f.e==='aggTrade'){const size=Number(f.q);if(!Number.isFinite(size)||size<=0||typeof f.m!=='boolean'||f.a===undefined)throw new Error('invalid Binance trade');return [{source,atMs,id:String(f.a),signedFlow:f.m?-size:size}];}
   return [];

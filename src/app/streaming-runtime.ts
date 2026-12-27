@@ -144,6 +144,11 @@ export async function runStreaming(live:boolean){
   let latestInput:ActionTrigger|undefined;
   const rememberInput=()=>{const trigger=actionTrigger();if(trigger)latestInput=trigger;};
   const fastCancel=(now=Date.now())=>{void m.cancelStaleQuotes(now).catch(e=>onFatal(String(e)));};
+  const fastUsdOfi=(now:number)=>{
+    const threshold=profile.strategy!.aggressorOfiPullUsd;if(threshold<=0||m.halted)return;
+    const snapshot=planner.usdOfi.snapshot(now),sides=guard.blockUsdOfi(snapshot,threshold,now,contracts.some(c=>c.kind==='RANGE'));
+    if(sides.length){const event={...snapshot,thresholdUsd:threshold,sides};ledger.recordAudit('usd-ofi-pull:'+now+':'+sides.join(','),'usd_ofi_pull',now,event);setImmediate(()=>log('USD aggressor imbalance pull',event));}
+  };
   const underlying=(source:string,value:number,microprice?:number)=>{rememberInput();const now=Date.now();paper?.step({kind:'clock',atMs:now});m.observeUnderlying(source,value);if(microprice!==undefined&&(profile.strategy!.softQuoteTtlMs>0||postMoveEnabled(profile.strategy!)))m.observeUnderlying(source+'-microprice',microprice);fastCancel(now);};
   function fastRisk(now:number,z=0,depleted=false){
     if(m.halted)return; // The emergency halt already cancels and prevents new orders.
@@ -175,7 +180,7 @@ export async function runStreaming(live:boolean){
     feedSockets.push(openBrti(brtiAuth,t=>{if(valid()){underlying('brti-'+t.hz,t.value);planner.brti(t);if(t.hz===5)fastRisk(t.receivedMs);}},fail),...openSpotStreams(t=>{if(valid()){underlying(t.source,(t.bid+t.ask)/2,spotMicroprice(t));planner.spot(t);fastRisk(t.atMs,l2Flow.get(t.source)?.update(t.atMs,t.signedFlow)??0,t.depleted);}},fail,asset));
     function connectAggressor(source:typeof sources[number]){
       if(!valid())return;
-      const ws=openAggressorStreams(t=>{if(valid()){rememberInput();planner.trade(t);}},(reason,s)=>{
+      const ws=openAggressorStreams(t=>{if(valid()){rememberInput();planner.trade(t);fastUsdOfi(t.atMs);}},(reason,s)=>{
         if(!valid())return;planner.forgetTrades(s);logThrottled('Aggressor reconnect',s,{source:s,reason},5000);ws.close();feedSockets=feedSockets.filter(x=>x!==ws);setTimeout(()=>{if(valid())connectAggressor(s);},2000);
       },asset,[source])[0];feedSockets.push(ws);
     }
@@ -217,7 +222,7 @@ export async function runStreaming(live:boolean){
   const tick=setInterval(()=>{
     if(stopping||inTick)return;inTick=true;
     try{
-      const now=Date.now();paper?.step({kind:'clock',atMs:now});ledger.markoutSettled(now);
+      const now=Date.now();paper?.step({kind:'clock',atMs:now});fastUsdOfi(now);ledger.markoutSettled(now);
       if(!live&&marketRecovery.pending&&!m.halted&&!m.submitting&&!m.registry.active.length)marketRecovery.confirm(marketRecovery.generation,resyncBooksFresh(),true);
       const ratios=new Map<Venue,number>([['kalshi',m.capital.freeRatio('kalshi')],['polymarket-us',m.capital.freeRatio('polymarket-us')]]);
       const plan=planner.quotes(now,contracts,m.net,m.venueNet,ratios,!canQuote());latestPlan=plan;

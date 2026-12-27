@@ -1,10 +1,13 @@
 import {parseQty,type QtyInt} from '../core/fixed-point.js';
+import type {Venue} from '../core/types.js';
 
 export interface StrategySettings{
   fairMidBlendAlpha:number;maxNetPosition:QtyInt;inventorySkewStart:QtyInt;inventoryWidenInt:number;
   maxQuoteAgeMs:number;cancelMidMoveTicks:number;crossVenueCancelTicks:number;spotCancelMoveBps:number;
   softQuoteTtlMs:number;crossVenueFillPullMs:number;postMoveCooldownMs:number;postMoveBps:number;postMoveWindowMs:number;
   expiryPauseSeconds:number;expiryPauseMinProb:number;expiryPauseMaxProb:number;
+  modelDf:number;minHalfSpreadTicks?:number;venueMinHalfSpreadTicks:Partial<Record<Venue,number>>;venueSpotCancelMoveBps:Partial<Record<Venue,number>>;
+  aggressorOfiWindowMs:number;aggressorOfiPullUsd:number;aggressorOfiWidenUsd:number;aggressorOfiWidenTicks:number;
 }
 export function strategySettings(env:NodeJS.ProcessEnv=process.env):StrategySettings{
   const number=(key:string,fallback:number,min:number,max:number,integer=false)=>{
@@ -13,6 +16,8 @@ export function strategySettings(env:NodeJS.ProcessEnv=process.env):StrategySett
     return n;
   };
   const quantity=(key:string,fallback:string)=>{const n=parseQty(env[key]??fallback);if(n<=0)throw new Error('invalid '+key);return n;};
+  const optional=(key:string,min:number,max:number,integer=false)=>env[key]===undefined||env[key]===''?undefined:number(key,0,min,max,integer);
+  const modelDf=number('MODEL_DF',5,2,1_000_000);if(modelDf<=2)throw new Error('MODEL_DF must exceed 2 for finite variance');
   const maxQuoteAgeMs=number('MAX_QUOTE_AGE_MS',750,1,86400000,true);
   const expiryPauseMinProb=number('EXPIRY_PAUSE_MIN_PROB',.25,0,1),expiryPauseMaxProb=number('EXPIRY_PAUSE_MAX_PROB',.75,0,1);
   if(expiryPauseMinProb&&expiryPauseMaxProb&&expiryPauseMinProb>=expiryPauseMaxProb)throw new Error('expiry pause probability bounds must be increasing');
@@ -22,8 +27,14 @@ export function strategySettings(env:NodeJS.ProcessEnv=process.env):StrategySett
     crossVenueCancelTicks:number('CROSS_VENUE_CANCEL_TICKS',2,1,10000,true),spotCancelMoveBps:number('SPOT_CANCEL_MOVE_BPS',2,0.01,10000),
     softQuoteTtlMs:number('SOFT_QUOTE_TTL_MS',maxQuoteAgeMs,0,86400000,true),crossVenueFillPullMs:number('CROSS_VENUE_FILL_PULL_MS',750,0,86400000,true),
     postMoveCooldownMs:number('POST_MOVE_COOLDOWN_MS',200,0,86400000,true),postMoveBps:number('POST_MOVE_BPS',2,0,10000),postMoveWindowMs:number('POST_MOVE_WINDOW_MS',1000,0,60000,true),
-    expiryPauseSeconds:number('EXPIRY_PAUSE_SECONDS',45,0,86400),expiryPauseMinProb,expiryPauseMaxProb};
+    expiryPauseSeconds:number('EXPIRY_PAUSE_SECONDS',45,0,86400),expiryPauseMinProb,expiryPauseMaxProb,
+    modelDf,minHalfSpreadTicks:optional('MIN_HALF_SPREAD_TICKS',0,10000,true),venueMinHalfSpreadTicks:{kalshi:optional('KALSHI_MIN_HALF_SPREAD_TICKS',0,10000,true),'polymarket-us':optional('POLYUS_MIN_HALF_SPREAD_TICKS',0,10000,true)},
+    venueSpotCancelMoveBps:{kalshi:optional('KALSHI_SPOT_CANCEL_MOVE_BPS',.01,10000),'polymarket-us':optional('POLYUS_SPOT_CANCEL_MOVE_BPS',.01,10000)},
+    aggressorOfiWindowMs:number('AGGRESSOR_OFI_WINDOW_MS',1000,500,2000,true),aggressorOfiPullUsd:number('AGGRESSOR_OFI_PULL_USD',0,0,Number.MAX_SAFE_INTEGER),aggressorOfiWidenUsd:number('AGGRESSOR_OFI_WIDEN_USD',0,0,Number.MAX_SAFE_INTEGER),aggressorOfiWidenTicks:number('AGGRESSOR_OFI_WIDEN_TICKS',1,0,10000,true)};
 }
+
+export const venueHalfSpreadTicks=(s:StrategySettings|undefined,venue:Venue)=>s?.venueMinHalfSpreadTicks[venue]??s?.minHalfSpreadTicks;
+export const venueSpotCancelBps=(s:StrategySettings,venue:Venue)=>s.venueSpotCancelMoveBps[venue]??s.spotCancelMoveBps;
 
 /** A soft TTL never grants permission to exceed the independently configured hard ceiling. */
 export const quoteTtlMs=(s:StrategySettings)=>Math.min(s.maxQuoteAgeMs,s.softQuoteTtlMs||s.maxQuoteAgeMs);

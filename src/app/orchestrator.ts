@@ -22,6 +22,7 @@ import {openBrti,openSpotStreams,OracleState,type BrtiTick,type SpotTick} from "
 import {aggressorSources,openAggressorStreams,type SpotTrade} from "../pricing/aggressor-flow.js";
 import {digitalFair} from "../pricing/twap-digital-model.js";
 import {ToxicityGuard,FlowZScore} from "../risk/toxicity-guard.js";
+import {RollingUsdOfi} from '../risk/usd-ofi.js';
 import {CapitalAllocator} from "../risk/capital-allocator.js";
 import {OrderRegistry} from "../oms/order-registry.js";
 import {Ledger,type PricingTelemetry} from "../accounting/ledger.js";
@@ -125,11 +126,13 @@ export class PaperEngine{
   private readonly guard:ToxicityGuard;
   private readonly strategy:IQuotingStrategy;private fillCount=0;private quoteCount=0;
   private readonly motion?:QuoteMotion;
+  private readonly usdOfi:RollingUsdOfi;
   private fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();private fairAtMs?:number;
   private started=false;
   constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger,private readonly settings:PaperSettings=paperSettings('replay',{})!){
     this.sim=new MicrostructureReplay(settings.cancelLatencyMs,settings.placeLatencyMs,settings.fillModel,settings);
     this.motion=profile.strategy?new QuoteMotion(profile.strategy):undefined;
+    this.usdOfi=new RollingUsdOfi(profile.strategy?.aggressorOfiWindowMs??1000);
     this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(profile.capitalCapMicros);
     for(const v of ["kalshi","polymarket-us"] as const)this.capital.updateBalance(v,profile.capitalCapMicros/2n,profile.capitalCapMicros/2n);
     this.strategy=profile.kinds.includes("UP_DOWN")?new CrossVenueMM():new StructuralLadderQuoter();
@@ -150,7 +153,8 @@ export class PaperEngine{
     if(e.kind==="brti"){this.oracle.ingestBrti(e.tick);this.motion?.spot('brti-'+e.tick.hz,e.tick.value,now);if(e.tick.hz===5)this.guard.touch("brti",now);}
     if(e.kind==="spot"){this.oracle.ingestSpot(e.tick);this.motion?.spot(e.tick.source,(e.tick.bid+e.tick.ask)/2,now);if(this.motion&&(this.motion.settings.softQuoteTtlMs>0||postMoveEnabled(this.motion.settings)))this.motion.spot(e.tick.source+'-microprice',spotMicroprice(e.tick),now);this.guard.touch(e.tick.source,now);}
     let latestZ=0;
-    if(e.kind==='spotTrade'){this.actualFlow=true;latestZ=this.tradeFlow.get(e.trade.source)!.update(now,e.trade.signedFlow);}
+    if(e.kind==='spotTrade'){this.actualFlow=true;latestZ=this.tradeFlow.get(e.trade.source)!.update(now,e.trade.signedFlow);this.usdOfi.add({...e.trade,atMs:now});}
+    const usdOfi=this.usdOfi.snapshot(now);this.guard.blockUsdOfi(usdOfi,this.profile.strategy?.aggressorOfiPullUsd??0,now,this.contracts.some(c=>c.kind==='RANGE'));
     if(e.kind==="spot"){if(!this.actualFlow)latestZ=this.flow.update(now,e.tick.signedFlow);else latestZ=this.tradeFlow.get(e.tick.source)!.update(now,0);}
     if(e.kind==="book"){this.books.set(marketKey(e.book.venue,e.book.marketId),e.book);this.motion?.book(e.book);this.guard.touch(e.book.venue,now);}
     const required=["brti","coinbase","kraken","kalshi","polymarket-us"];
@@ -189,7 +193,7 @@ export class PaperEngine{
     }
     for(const c of this.contracts){const f=fair.get(c.id);if(!f)continue;const p=price(Math.round(f.probability*10000));this.ledger.mark(c.venue,c.marketId,p,now,"mark:"+marketKey(c.venue,c.marketId)+":"+now);this.ledger.markout(c.venue,c.marketId,p,now);}
     if(this.ledger.circuitBreaker(Math.max(0,now-3600_000)).length)this.guard.halt("accounting circuit breaker");
-    const wanted=this.strategy.quote({now,profile:this.profile,contracts:this.contracts,books:this.books,fair,netYes:this.net,venueYes:this.venueNet,freeRatio:new Map([["kalshi",this.capital.freeRatio("kalshi")],["polymarket-us",this.capital.freeRatio("polymarket-us")]]),halted:this.guard.isHalted}).filter(q=>!this.guard.blockedSide(q.side,now));
+    const wanted=this.strategy.quote({now,profile:this.profile,contracts:this.contracts,books:this.books,fair,usdOfiSigned:usdOfi.signedUsd,netYes:this.net,venueYes:this.venueNet,freeRatio:new Map([["kalshi",this.capital.freeRatio("kalshi")],["polymarket-us",this.capital.freeRatio("polymarket-us")]]),halted:this.guard.isHalted}).filter(q=>!this.guard.blockedSide(q.side,now));
     const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+":"+q.side;
     for(const q of this.quotes.values()){
       const w=wanted.find(x=>slot(x)===slot(q));

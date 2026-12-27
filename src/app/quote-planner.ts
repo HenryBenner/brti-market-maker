@@ -5,6 +5,7 @@ import {OracleState,type BrtiTick,type SpotTick} from '../pricing/brti-oracle-fe
 import {aggressorSources,type AggressorSource,type SpotTrade} from '../pricing/aggressor-flow.js';
 import {digitalFair} from '../pricing/twap-digital-model.js';
 import {FlowZScore} from '../risk/toxicity-guard.js';
+import {RollingUsdOfi} from '../risk/usd-ofi.js';
 import {CrossVenueMM} from '../strategy/cross-venue-mm.js';
 import {StructuralLadderQuoter,structuralSurface} from '../strategy/structural-ladder-quoter.js';
 import {marketKey,type IQuotingStrategy} from '../strategy/interface.js';
@@ -13,15 +14,16 @@ import type {PricingTelemetry} from '../accounting/ledger.js';
 /** Fair marks, fresh-book gating and per-contract toxicity cooldowns shared by streaming runtimes. */
 export class QuotePlanner{
   readonly oracle=new OracleState();readonly books=new Map<string,BookSnapshot>();
+  readonly usdOfi:RollingUsdOfi;
   private readonly flow=new Map<AggressorSource,FlowZScore>();private readonly tradeSeen=new Map<string,number>();
   private readonly depletion=new Map<string,number>();private readonly marks=new Map<string,{at:number;probability:number}[]>();private readonly blocked=new Map<string,number>();
   private readonly strategy:IQuotingStrategy;
-  constructor(readonly profile:MarketProfile,readonly sources:readonly AggressorSource[]=aggressorSources()){for(const source of sources)this.flow.set(source,new FlowZScore());this.strategy=profile.kinds.includes('UP_DOWN')?new CrossVenueMM():new StructuralLadderQuoter();}
+  constructor(readonly profile:MarketProfile,readonly sources:readonly AggressorSource[]=aggressorSources()){this.usdOfi=new RollingUsdOfi(profile.strategy?.aggressorOfiWindowMs??1000);for(const source of sources)this.flow.set(source,new FlowZScore());this.strategy=profile.kinds.includes('UP_DOWN')?new CrossVenueMM():new StructuralLadderQuoter();}
   brti(t:BrtiTick){this.oracle.ingestBrti(t);}
   spot(t:SpotTick){this.oracle.ingestSpot(t);if(t.depleted)this.depletion.set(t.source,t.atMs);}
-  trade(t:SpotTrade){const f=this.flow.get(t.source);if(!f)return;this.tradeSeen.set(t.source,t.atMs);f.update(t.atMs,t.signedFlow);}
-  resetFeeds(){this.oracle.resetGap();this.tradeSeen.clear();this.depletion.clear();this.marks.clear();this.blocked.clear();for(const source of this.sources)this.flow.set(source,new FlowZScore());}
-  forgetTrades(source:AggressorSource){this.tradeSeen.delete(source);this.flow.set(source,new FlowZScore());}
+  trade(t:SpotTrade){const f=this.flow.get(t.source);if(!f)return;this.tradeSeen.set(t.source,t.atMs);f.update(t.atMs,t.signedFlow);this.usdOfi.add(t);}
+  resetFeeds(){this.oracle.resetGap();this.tradeSeen.clear();this.depletion.clear();this.marks.clear();this.blocked.clear();this.usdOfi.reset();for(const source of this.sources)this.flow.set(source,new FlowZScore());}
+  forgetTrades(source:AggressorSource){this.tradeSeen.delete(source);this.flow.set(source,new FlowZScore());this.usdOfi.forget(source);}
   book(b:BookSnapshot){this.books.set(marketKey(b.venue,b.marketId),b);}
   resetBooks(){this.books.clear();}
   calculate(now:number,contracts:readonly CanonicalContract[],calibrate=true){
@@ -69,11 +71,11 @@ export class QuotePlanner{
         else reasons.push('no eligible fresh market pairs');
       }
     }else reasons.push('waiting for quote planner');
-    return {reasons,oracle:this.oracle.diagnostics(now),aggressors,aggressorMaxAgeMs:10000,books,bookMaxAgeMs:this.profile.maxFeedAgeMs,
+    return {reasons,oracle:this.oracle.diagnostics(now),aggressors,aggressorMaxAgeMs:10000,usdOfi:this.usdOfi.snapshot(now),books,bookMaxAgeMs:this.profile.maxFeedAgeMs,
       discoveredContracts:contracts.length,activeContracts:active.length,eligibleContracts:plan?.eligible.length??0,fairErrors:plan?.fairErrors??[]};
   }
   quotes(now:number,contracts:readonly CanonicalContract[],netYes:ReadonlyMap<string,QtyInt>,venueYes:ReadonlyMap<string,QtyInt>,freeRatio:ReadonlyMap<Venue,number>,halted:boolean){
-    const plan=this.calculate(now,contracts);const wanted=this.strategy.quote({now,profile:this.profile,contracts:plan.eligible,books:this.books,fair:plan.fair,netYes,venueYes,freeRatio,halted:halted||!plan.ready}).filter(q=>!plan.throttled.has(q.contract.id+':'+q.side));
+    const plan=this.calculate(now,contracts);const wanted=this.strategy.quote({now,profile:this.profile,contracts:plan.eligible,books:this.books,fair:plan.fair,usdOfiSigned:this.usdOfi.snapshot(now).signedUsd,netYes,venueYes,freeRatio,halted:halted||!plan.ready}).filter(q=>!plan.throttled.has(q.contract.id+':'+q.side));
     return {...plan,wanted};
   }
 }

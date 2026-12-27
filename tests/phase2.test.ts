@@ -7,7 +7,7 @@ import {MicrostructureReplay} from "../src/sim/microstructure-replay.js";
 import {price,qty} from "../src/core/fixed-point.js";
 import type {BookSnapshot} from "../src/core/types.js";
 test("exact discrete variance collapse and t CDF",()=>{
- assert(Math.abs(remainingVarianceSeconds(60)-20.5028)<1e-8);assert.equal(remainingVarianceSeconds(1,59),1/3600);assert.equal(remainingVarianceSeconds(0,60),0);
+ assert(Math.abs(remainingVarianceSeconds(60)-20.50277777777778)<1e-12);assert.equal(remainingVarianceSeconds(1,59),1/3600);assert.equal(remainingVarianceSeconds(0,60),0);
  assert(Math.abs(studentTCdf(2.5705818366,5)-0.975)<1e-8);assert.equal(studentTCdf(0,5),0.5);assert(Math.abs(studentTCdf(-2,5)-(1-studentTCdf(2,5)))<1e-14);
  const input={strike:100,spot:100,sigma1s:0.001,tau:30,printed:30,realizedAverage:100};
  assert.equal(digitalFair(input).fair,0.5);assert(rangeFair(input,101)>0);assert.equal(digitalFair({...input,tau:0,printed:60,realizedAverage:100}).fair,1);

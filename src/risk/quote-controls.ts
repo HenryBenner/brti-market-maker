@@ -1,4 +1,5 @@
-import {postMoveEnabled,quoteTtlMs,type StrategySettings} from '../config/strategy.js';
+import {postMoveEnabled,quoteTtlMs,venueSpotCancelBps,venueHalfSpreadTicks,type StrategySettings} from '../config/strategy.js';
+import {poolLogOdds} from '../pricing/log-odds.js';
 import type {BookSnapshot,CanonicalContract,OrderState,Quote} from '../core/types.js';
 import {marketKey} from '../strategy/interface.js';
 import {qty,type QtyInt} from '../core/fixed-point.js';
@@ -12,11 +13,14 @@ export function spotMicroprice(t:{bid:number;ask:number;bidQty:number;askQty:num
   const depth=t.bidQty+t.askQty;
   return depth>0?(t.ask*t.bidQty+t.bid*t.askQty)/depth:(t.bid+t.ask)/2;
 }
-export const blendFair=(fair:number,mid:number|undefined,alpha:number)=>mid===undefined?fair:alpha*fair+(1-alpha)*mid/10000;
+export const blendFair=(fair:number,mid:number|undefined,alpha:number)=>poolLogOdds(fair,mid===undefined?undefined:mid/10000,alpha);
 export function tickSize(c:CanonicalContract,p:number){
   const sorted=[...c.ticks].sort((a,b)=>Math.max(a.start-p,p-a.end,0)-Math.max(b.start-p,p-b.end,0));
   if(!sorted[0]||sorted[0].step<=0)throw new Error('missing venue tick size');
   return sorted[0].step;
+}
+export function minHalfSpread(c:CanonicalContract,anchor:number,globalInt:number,settings?:StrategySettings){
+  const ticks=venueHalfSpreadTicks(settings,c.venue);return ticks===undefined?globalInt:ticks*tickSize(c,anchor*10000);
 }
 type Outstanding=Pick<OrderState,'contract'|'side'|'remaining'>;
 /** Worst-case same-side fills, including pending placement and cancellation. Opposite orders cannot fund more risk. */
@@ -81,7 +85,7 @@ export class QuoteMotion{
     for(const [source,prior] of ref.spots){
       const value=this.spots.get(source);if(value===undefined)continue;
       const bps=(value-prior)/prior*10000;
-      if((o.contract.kind==='RANGE'?Math.abs(bps):d*bps)+1e-9>=this.settings.spotCancelMoveBps)return 'underlying price move';
+      if((o.contract.kind==='RANGE'?Math.abs(bps):d*bps)+1e-9>=venueSpotCancelBps(this.settings,o.contract.venue))return 'underlying price move';
     }
   }
 }

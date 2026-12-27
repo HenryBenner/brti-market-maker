@@ -1,10 +1,12 @@
 /** Pure statistical computations; floating point here represents probabilities, not cash. */
+const TWAP_SECONDS=60;
+const discreteVariance=(n:number)=>n*(n+1)*(2*n+1)/(6*TWAP_SECONDS**2);
 export function remainingVarianceSeconds(tau:number,printed?:number):number{
   if(!Number.isFinite(tau)||tau<0)throw new Error("invalid time to close");
-  if(tau>=60)return tau-39.4972;
-  const m=printed??60-Math.ceil(tau);
-  if(!Number.isInteger(m)||m<0||m>60)throw new Error("invalid realized tick count");
-  const n=60-m;return n*(n+1)*(2*n+1)/(6*3600);
+  if(tau>TWAP_SECONDS)return tau-TWAP_SECONDS+discreteVariance(TWAP_SECONDS);
+  const m=printed??TWAP_SECONDS-Math.ceil(tau);
+  if(!Number.isInteger(m)||m<0||m>TWAP_SECONDS)throw new Error("invalid realized tick count");
+  return discreteVariance(TWAP_SECONDS-m);
 }
 function logGamma(z:number):number{
   const p=[676.5203681218851,-1259.1392167224028,771.3234287776531,-176.6150291621406,12.507343278686905,-0.13857109526572012,9.984369578019572e-6,1.5056327351493116e-7];
@@ -30,19 +32,25 @@ export function studentTCdf(x:number,df:number):number{
   const a=regularBeta(df/(df+x*x),df/2,0.5)/2;return x>0?1-a:a;
 }
 export interface DigitalInput {strike:number;spot:number;nowcast?:number;sigma1s:number;tau:number;printed?:number;realizedAverage?:number;df?:number;tieToYes?:boolean}
-export function digitalFair(input:DigitalInput):{fair:number;mean:number;varianceSeconds:number;scale:number}{
+export function digitalFair(input:DigitalInput):{fair:number;mean:number;varianceSeconds:number;scale:number;std:number;z:number}{
   const {strike,spot,sigma1s,tau,printed,realizedAverage,df=5,tieToYes=true}=input;
-  const s=input.nowcast??spot;
-  if(![s,spot,strike,sigma1s,tau,df].every(Number.isFinite)||s<=0||spot<=0||strike<=0||sigma1s<0||df<=2||tau<0)throw new Error("invalid digital input");
-  const m=tau>=60?0:printed??0;
-  if(tau<60&&printed===undefined)throw new Error("aligned realized tick count required");
+  // BRTI is the settlement underlying. The constituent nowcast remains an
+  // observational feed value, not a replacement for S_m in the exact TWAP.
+  if(![spot,strike,sigma1s,tau,df].every(Number.isFinite)||spot<=0||strike<=0||sigma1s<0||df<=2||tau<0)throw new Error("invalid digital input");
+  const m=tau>TWAP_SECONDS?0:printed??0;
+  if(tau<TWAP_SECONDS&&printed===undefined)throw new Error("aligned realized tick count required");
   if(m>0&&(realizedAverage===undefined||!Number.isFinite(realizedAverage)||realizedAverage<=0))throw new Error("aligned realized average required");
   if(tau===0&&m!==60)throw new Error("settlement requires all 60 ticks");
-  const mean=m===0?s:(m*realizedAverage!+(60-m)*s)/60;
   const varianceSeconds=remainingVarianceSeconds(tau,m);
-  const scale=spot*sigma1s*Math.sqrt(varianceSeconds)*Math.sqrt((df-2)/df);
+  const mean=m===0?spot:(m*realizedAverage!+(TWAP_SECONDS-m)*spot)/TWAP_SECONDS;
+  const std=spot*sigma1s*Math.sqrt(varianceSeconds);
+  if(!Number.isFinite(mean)||!Number.isFinite(std))throw new Error('invalid TWAP moments');
+  const z=std===0?(mean===strike?0:mean>strike?Infinity:-Infinity):(mean-strike)/std;
+  // A standard Student-t has variance df/(df-2); this scale matches the
+  // conditional arithmetic-average variance instead of inflating it.
+  const scale=std*Math.sqrt((df-2)/df);
   const fair=scale===0?(mean>strike||(mean===strike&&tieToYes)?1:0):studentTCdf((mean-strike)/scale,df);
-  return {fair,mean,varianceSeconds,scale};
+  return {fair,mean,varianceSeconds,scale,std,z};
 }
 export function rangeFair(input:DigitalInput,upper:number):number{
   if(upper<=input.strike)throw new Error("invalid range");

@@ -4,6 +4,7 @@ import {pathToFileURL} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {readTrendFills,type FillRow} from './trends.js';
 import type {RestActionLatency} from '../core/action-latency.js';
+import {poolLogOdds} from '../pricing/log-odds.js';
 
 const alphas=[0,.1,.2,.3,.5,.75,1];
 const expiryBucket=(n:number|null)=>n===null||n<0||n>900?'unknown/outside':n<120?'0-2m':n<300?'2-5m':n<600?'5-10m':'10-15m';
@@ -36,7 +37,7 @@ export function audit(paths:readonly string[]){
   const breakdown=(bucket:(r:FillRow)=>string)=>[...grouped(rows,r=>r.venue+'|'+bucket(r))].map(([key,rs])=>({venue:rs[0].venue,bucket:key.split('|')[1],...summarize(rs)}));
   const brier=[...grouped(rows,r=>r.venue).entries(),['combined',rows] as const].flatMap(([venue,rs])=>{
     const paired=rs.filter(r=>r.mid!==null&&(r.outcome===0||r.outcome===10000)),weight=paired.reduce((s,r)=>s+r.qty,0);
-    return alphas.map(alpha=>({venue,alpha,fills:paired.length,cts:weight/100,brier:weight?paired.reduce((s,r)=>s+r.qty*((alpha*r.fair+(1-alpha)*r.mid!-r.outcome!)/10000)**2,0)/weight:null}));
+    return alphas.map(alpha=>({venue,alpha,fills:paired.length,cts:weight/100,brier:weight?paired.reduce((s,r)=>s+r.qty*(poolLogOdds(r.fair/10000,r.mid!/10000,alpha)-r.outcome!/10000)**2,0)/weight:null,linear_brier:weight?paired.reduce((s,r)=>s+r.qty*((alpha*r.fair+(1-alpha)*r.mid!-r.outcome!)/10000)**2,0)/weight:null}));
   });
   return {markets,expiry:breakdown(r=>expiryBucket(r.secondsToExpiry)),age:breakdown(r=>ageBucket(r.quoteAgeMs)),brier,latency:latencySummary(paths)};
 }
@@ -46,7 +47,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   if(!paths.length)console.log('No matching databases found.');else{
     const r=audit(paths);console.log('Settlement PnL net of fees, ROI on gross entry collateral; unresolved/unknown-fee fills excluded from PnL.');console.table(r.markets);
     console.log('Seconds to expiry');console.table(r.expiry);console.log('Quote age');console.table(r.age);
-    console.log('Contract-weighted paired settled Brier sweep (alpha=0 midpoint, alpha=1 raw model)');console.table(r.brier);
+    console.log('Contract-weighted paired settled Brier sweep (log-odds pooling; linear_brier retains the historical comparison)');console.table(r.brier);
     console.log('REST action latency (ms, per HTTP attempt, response headers not private confirmation; quote_tick uses latest valid WS input)');console.table(r.latency);
   }
 }

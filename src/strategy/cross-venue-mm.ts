@@ -7,7 +7,8 @@ import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js"
 import {logThrottled} from "../core/logger.js";
 import {cancelLeadMs} from "../config/profiles.js";
 import {gammaPaused} from "../config/strategy.js";
-import {bookMid,blendFair,inventoryRoom,capQuote} from "../risk/quote-controls.js";
+import {bookMid,blendFair,inventoryRoom,capQuote,minHalfSpread,tickSize} from "../risk/quote-controls.js";
+import {usdOfiAdverseSide} from '../risk/usd-ofi.js';
 export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   if(ctx.profile.liveClipBounds&&Math.ceil(ctx.profile.clipMin/c.minimumQty)*c.minimumQty>ctx.profile.clipMax){
     logThrottled("Live quote skipped: venue minimum/quantity increment incompatible with clip cap",marketKey(c.venue,c.marketId),{venue:c.venue,market:c.marketId,minimumTradeQty:c.minimumQty/100,maxClip:ctx.profile.clipMax/100},15000);return [];
@@ -19,12 +20,17 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   if(gammaPaused(ctx.profile,tau,fair.probability))return [];
   const net=ctx.netYes.get(c.id)??qty(0),localNet=ctx.venueYes.get(market)??qty(0);
   const settings=ctx.profile.strategy,anchor=blendFair(fair.probability,bookMid(book),settings?.fairMidBlendAlpha??1);
-  const centers=quoteCenters(anchor,net,qty(Math.min(ctx.profile.clipMin,settings?.maxNetPosition??ctx.profile.clipMin)),ctx.profile.inventoryGamma,fair.varianceSeconds,ctx.profile.minHalfSpreadInt,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
+  const halfSpread=minHalfSpread(c,anchor,ctx.profile.minHalfSpreadInt,settings);
+  const centers=quoteCenters(anchor,net,qty(Math.min(ctx.profile.clipMin,settings?.maxNetPosition??ctx.profile.clipMin)),ctx.profile.inventoryGamma,fair.varianceSeconds,halfSpread,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
+  const toxicSide=usdOfiAdverseSide(ctx.usdOfiSigned??0,settings?.aggressorOfiWidenUsd??0);
   const results:Quote[]=[];
   for(const side of ["BID","ASK"] as const){
     if((side==="BID"&&book.asks.length===0)||(side==="ASK"&&book.bids.length===0))continue;
     const direction=side==="BID"?1:-1;
-    const widen=settings&&Math.max(direction*net,direction*localNet)>=settings.inventorySkewStart?settings.inventoryWidenInt:0;
+    const inventoryWiden=settings&&Math.max(direction*net,direction*localNet)>=settings.inventorySkewStart?settings.inventoryWidenInt:0;
+    // Flow never shifts the anchor, raises order size or improves the opposite quote.
+    const ofiWiden=settings&&toxicSide&&(side===toxicSide||c.kind==='RANGE')?settings.aggressorOfiWidenTicks*tickSize(c,centers[side==='BID'?'bid':'ask']):0;
+    const widen=inventoryWiden+ofiWiden;
     const raw=side==="BID"?Math.min(centers.bid-widen,book.asks[0].price-1):Math.max(centers.ask+widen,book.bids[0].price+1);
     if(raw<=0||raw>=10_000)continue;
     try{

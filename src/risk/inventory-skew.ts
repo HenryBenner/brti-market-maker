@@ -1,4 +1,5 @@
 import {price,type PriceInt,type QtyInt} from "../core/fixed-point.js";
+import {boundedProbability,logit,sigmoid} from '../pricing/log-odds.js';
 /** Acklam normal inverse; probability-space math only. */
 export function normalInv(p:number):number{
   if(p<=0)return -Infinity;if(p>=1)return Infinity;
@@ -17,8 +18,12 @@ export function binaryVariance(p:number,tauEff:number,horizon=30):number{
   return Math.min(p*(1-p),phi*phi*horizon/Math.max(tauEff,1));
 }
 export function reservationPrice(p:number,qNet:QtyInt,clip:QtyInt,gamma:number,tauEff:number,horizon=30):number{
-  if(clip<=0||gamma<0)throw new Error("invalid skew input");
-  return Math.min(.9999,Math.max(.0001,p-(qNet/clip)*gamma*binaryVariance(p,tauEff,horizon)));
+  if(clip<=0||!Number.isFinite(gamma)||gamma<0)throw new Error("invalid skew input");
+  const anchor=boundedProbability(p),varianceOverHorizon=binaryVariance(anchor,tauEff,horizon);
+  // q_inv is the existing clip-normalized net inventory. binaryVariance already
+  // integrates sigma_b^2 over H, including the binary-payoff variance cap.
+  const skew=(qNet/clip)*gamma*varianceOverHorizon;
+  return skew===0?anchor:sigmoid(logit(anchor)-skew);
 }
 export function quoteCenters(p:number,qNet:QtyInt,clip:QtyInt,gamma:number,tauEff:number,halfSpreadInt:number,freeRatio:number,localNet:QtyInt,kVolInt=100,toxBufferInt=0,horizon=30):{bid:PriceInt;ask:PriceInt}{
   const center=reservationPrice(p,qNet,clip,gamma,tauEff,horizon);

@@ -27,7 +27,7 @@ import {contract,quote} from './helpers.js';
 const b=(atMs:number,mid=5000,c=contract(),depth=1000):BookSnapshot=>({venue:c.venue,marketId:c.marketId,atMs,bids:[{price:price(mid-200),qty:qty(depth)}],asks:[{price:price(mid+200),qty:qty(depth)}]});
 test('midpoint anchor blends exact endpoints and refuses stale books',()=>{
   assert.equal(strategySettings({}).fairMidBlendAlpha,0);assert.equal(strategySettings({}).maxNetPosition,300);
-  const mid=bookMid(b(1000));assert.equal(blendFair(.7,mid,0),.5);assert.equal(blendFair(.7,mid,.5),.6);assert.equal(blendFair(.7,mid,1),.7);assert.equal(blendFair(.7,undefined,0),.7);
+  const mid=bookMid(b(1000));assert.equal(blendFair(.7,mid,0),.5);assert(Math.abs(blendFair(.7,mid,.5)-1/(1+Math.sqrt(.3/.7)))<1e-12);assert.equal(blendFair(.7,mid,1),.7);assert.equal(blendFair(.7,undefined,0),.7);
   assert.throws(()=>strategySettings({FAIR_MID_BLEND_ALPHA:'1.1'}));
   const c=contract(),ctx={now:1000,contracts:[c],books:new Map([[marketKey(c.venue,c.marketId),b(1000)]]),fair:new Map([[c.id,{probability:.7,varianceSeconds:500}]]),netYes:new Map(),venueYes:new Map(),freeRatio:new Map([[c.venue,1]]),halted:false};
   const q0=quoteContract(c,{...ctx,profile:{...getProfile('15m-canary'),strategy:strategySettings({})}}),q1=quoteContract(c,{...ctx,profile:{...getProfile('15m-canary'),strategy:strategySettings({FAIR_MID_BLEND_ALPHA:'1'})}});

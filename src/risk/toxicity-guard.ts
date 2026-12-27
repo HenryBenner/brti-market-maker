@@ -1,5 +1,6 @@
 import type { Side,Venue } from "../core/types.js";
 import {gammaPaused,type GammaPolicy} from '../config/strategy.js';
+import {usdOfiAdverseSide,type UsdOfiSnapshot} from './usd-ofi.js';
 export interface CancelTarget { cancelSide:(side:Side,reason:string)=>Promise<unknown>; cancelAll:(reason:string)=>Promise<unknown>; triggerGroup?:()=>Promise<unknown> }
 export interface GuardConfig extends GammaPolicy { maxFeedAgeMs:number; halfSpread:number; externalGamma?:boolean }
 export class ToxicityGuard{
@@ -7,7 +8,11 @@ export class ToxicityGuard{
   private last=new Map<string,number>();private disconnected=new Set<Venue>();
   private halted=false;private blocked=new Map<Side,number>();
   blockedSide(side:Side,now:number){return this.halted||(this.blocked.get(side)??-Infinity)>now;}
-  block(side:Side,now:number){if(this.halted)return;const already=this.blockedSide(side,now);this.blocked.set(side,now+1000);if(!already)this.dispatch(this.targets.map(t=>Promise.resolve().then(()=>t.cancelSide(side,"toxic flow"))));}
+  block(side:Side,now:number,reason='toxic flow'){if(this.halted)return false;const already=this.blockedSide(side,now);this.blocked.set(side,Math.max(this.blocked.get(side)??0,now+1000));if(!already)this.dispatch(this.targets.map(t=>Promise.resolve().then(()=>t.cancelSide(side,reason))));return !already;}
+  blockUsdOfi(s:UsdOfiSnapshot,threshold:number,now:number,range=false):Side[]{
+    const side=usdOfiAdverseSide(s.signedUsd,threshold);if(!side)return [];
+    const sides:Side[]=range?['BID','ASK']:[side];return sides.filter(side=>this.block(side,now,'USD aggressor imbalance'));
+  }
   constructor(private readonly targets:readonly CancelTarget[],private readonly cfg:GuardConfig,private readonly onError:(e:unknown)=>void=()=>{}){}
   get isHalted(){return this.halted;}
   touch(feed:string,now:number){this.last.set(feed,now);}
