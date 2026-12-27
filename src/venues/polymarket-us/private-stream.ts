@@ -1,7 +1,7 @@
 import {externalExposure,type MarketScope} from '../market-scope.js';
 import {PolySequence} from './sequence.js';
 import {polyProcessingDelayMessage} from './processing-delay.js';
-import {wsReceipt} from '../../core/action-latency.js';
+import {wsReceipt,actionTrigger} from '../../core/action-latency.js';
 import type { Position,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,errorDetails,transientReadError,VenueReadError,type SocketFactory } from "../common.js";
 import type { PolyClient } from "./client.js";
@@ -38,7 +38,7 @@ export function parsePositionSnapshot(raw:unknown,scope?:MarketScope,onIgnored=(
   if(Array.isArray(positions))return positions.flatMap(p=>parse(p));
   return Object.entries(object(positions)).flatMap(([id,p])=>parse(p,id));
 }
-export function parsePolyFill(raw:unknown):FillEvent|undefined{
+export function parsePolyFill(raw:unknown,localRecvTsMs=actionTrigger()?.localRecvTsMs):FillEvent|undefined{
   const f=object(raw);if(!('orderSubscriptionUpdate' in f))return;
   const x=object(object(f.orderSubscriptionUpdate).execution);
   if(x.type!=="EXECUTION_TYPE_PARTIAL_FILL"&&x.type!=="EXECUTION_TYPE_FILL")return;
@@ -51,7 +51,7 @@ export function parsePolyFill(raw:unknown):FillEvent|undefined{
   if((fee?.currency!=null&&fee.currency!=="USD")||(feeMicros!==0n&&fee?.currency!=="USD")||px.currency!=="USD")throw new Error("invalid execution currency");
   const atMs=Date.parse(string(x.transactTime)),size=privateQty(x.lastShares,'PolyUS lastShares'),aggressor=privateFlag(x.aggressor,'PolyUS aggressor');
   if(!Number.isSafeInteger(atMs)||size<=0)throw new Error("invalid PolyUS execution");
-  return {venue:"polymarket-us",marketId:privateId(order.marketSlug,'PolyUS order.marketSlug'),orderId:privateId(order.id,'PolyUS order.id'),fillId:privateId(x.id,'PolyUS execution.id'),side,price:privatePrice(px.value,'PolyUS lastPx.value'),qty:size,fee:feeMicros,atMs,maker:aggressor===undefined?undefined:!aggressor};
+  return {venue:"polymarket-us",marketId:privateId(order.marketSlug,'PolyUS order.marketSlug'),orderId:privateId(order.id,'PolyUS order.id'),fillId:privateId(x.id,'PolyUS execution.id'),side,price:privatePrice(px.value,'PolyUS lastPx.value'),qty:size,fee:feeMicros,atMs,...(localRecvTsMs===undefined?{}:{venueFillTsMs:atMs,localRecvTsMs}),maker:aggressor===undefined?undefined:!aggressor};
 }
 export function parsePolyOrderUpdate(raw:unknown):OrderObservation|undefined{
   const f=object(raw);if(!('orderSubscriptionUpdate' in f))return;

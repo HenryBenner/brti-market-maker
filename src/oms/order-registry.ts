@@ -32,7 +32,7 @@ export class OrderRegistry{
     if(!o||f.side!==o.side||f.marketId!==o.contract.marketId||f.qty<=0||f.qty>o.remaining||o.status==="REJECTED"||o.status==="FILLED")throw new Error("unreconciled fill");
     const remaining=qty(o.remaining-f.qty),filled=qty(o.filled+f.qty);
     const status=remaining===0?"FILLED":terminal.has(o.status)?o.status:o.status==="CANCEL_PENDING"?"CANCEL_PENDING":"PARTIAL";
-    this.save({...o,filled,remaining,status,updatedMs:Math.max(o.updatedMs,f.atMs)});this.seenFills.add(key);return true;
+    this.save({...o,filled,remaining,status,updatedMs:Math.max(o.updatedMs,f.localRecvTsMs??f.atMs)});this.seenFills.add(key);return true;
   }
   netOpen(venue:Venue,marketId:string){return qty(this.active.filter(o=>o.contract.venue===venue&&o.contract.marketId===marketId).reduce((sum,o)=>sum+(o.side==="BID"?o.remaining:-o.remaining),0));}
 }

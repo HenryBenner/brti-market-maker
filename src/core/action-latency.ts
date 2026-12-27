@@ -1,7 +1,7 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 
 export interface OrderActionRef{market?:string;order_id?:string;client_id?:string}
-export interface ActionTrigger{source:string;t_ws_recv:number|null;orders?:OrderActionRef[]}
+export interface ActionTrigger{source:string;t_ws_recv:number|null;localRecvTsMs?:number;orders?:OrderActionRef[]}
 const context=new AsyncLocalStorage<ActionTrigger>();
 /** Epoch-like timestamps with sub-millisecond precision, on a monotonic clock. */
 export const actionClock=()=>performance.timeOrigin+performance.now();
@@ -9,7 +9,7 @@ export const actionTrigger=()=>context.getStore();
 export function withActionTrigger<T>(trigger:ActionTrigger,fn:()=>T):T{return context.run(trigger,fn);}
 export function withOrderRefs<T>(orders:OrderActionRef[],fn:()=>T):T{return withActionTrigger({...(actionTrigger()??{source:'non_ws',t_ws_recv:null}),orders},fn);}
 export function wsReceipt<T>(source:string,handler:(event:T)=>void):(event:T)=>void{
-  return event=>withActionTrigger({source,t_ws_recv:actionClock()},()=>handler(event));
+  return event=>withActionTrigger({source,t_ws_recv:actionClock(),localRecvTsMs:Date.now()},()=>handler(event));
 }
 export interface RestActionLatency{
   venue:'kalshi'|'polymarket-us';action:string;method:string;path:string;source:string;

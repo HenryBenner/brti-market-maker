@@ -1,5 +1,6 @@
 import { createPrivateKey,sign,type KeyObject } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {Agent} from 'undici';
 import {actionClock,actionLatency,actionTrigger,restAction,type LatencyObserver,type RestActionLatency} from '../core/action-latency.js';
 /** A single persistent pool per origin, shared by both venue clients. */
@@ -19,6 +20,7 @@ export function signature(key: KeyObject,ts: string,method: string,path: string)
 }
 export type RequestPriority=boolean|"emergency";
 type Waiter={cost:number;priority:number;resolve:()=>void};
+const readDeadline=new AsyncLocalStorage<AbortSignal>();
 export class TokenBucket {
   private tokens:number; private last=performance.now();
   private queue:Waiter[]=[];private timer?:ReturnType<typeof setTimeout>;
@@ -36,9 +38,14 @@ export class TokenBucket {
     this.refill();if(this.queue.some(w=>w.priority>=priority)||this.tokens<cost+(urgent?0:this.reserve))return false;
     this.tokens-=cost;if(this.queue.length)this.pump();return true;
   }
-  async take(cost=1,urgent:RequestPriority=false):Promise<void> {
+  async take(cost=1,urgent:RequestPriority=false,signal?:AbortSignal):Promise<void> {
     if(cost<=0||cost>this.capacity-(urgent?0:this.reserve)) throw new Error("request exceeds token budget");
-    return new Promise(resolve=>{this.queue.push({cost,priority:urgent==="emergency"?2:urgent?1:0,resolve});this.pump();});
+    signal?.throwIfAborted();
+    return new Promise((resolve,reject)=>{
+      const abort=()=>{this.queue=this.queue.filter(w=>w!==waiter);signal?.removeEventListener('abort',abort);this.pump();reject(signal!.reason);};
+      const waiter:Waiter={cost,priority:urgent==="emergency"?2:urgent?1:0,resolve:()=>{signal?.removeEventListener('abort',abort);resolve();}};
+      signal?.addEventListener('abort',abort,{once:true});this.queue.push(waiter);this.pump();
+    });
   }
   private pump(){
     clearTimeout(this.timer);
@@ -64,7 +71,25 @@ export type ReadContext={venue:'kalshi'|'polymarket-us';market?:string;operation
 export class VenueReadError extends Error{
   constructor(readonly context:ReadContext,cause:unknown){super(cause instanceof Error?cause.message:String(cause),{cause});}
 }
-export async function readContext<T>(context:ReadContext,fn:()=>Promise<T>):Promise<T>{try{return await fn();}catch(e){throw new VenueReadError(context,e);}}
+export const REST_READ_TIMEOUT_MS=5000;
+/** Bound discovery pages, account snapshots and order-status reads, including token
+ * waits, retries, response bodies and adapters that fail to honor AbortSignal. */
+export async function readContext<T>(context:ReadContext,fn:()=>Promise<T>):Promise<T>{
+  try{
+    if(!['discovery','account','order-status'].includes(context.operation))return await fn();
+    const signal=readDeadline.getStore()??AbortSignal.timeout(REST_READ_TIMEOUT_MS);
+    signal.throwIfAborted();
+    return await readDeadline.run(signal,()=>new Promise<T>((resolve,reject)=>{
+      const abort=()=>reject(signal.reason);
+      signal.addEventListener('abort',abort,{once:true});
+      // The caller never receives a late result after timeout. Read context contains
+      // no writes, so abandoning a timed-out adapter cannot mutate OMS state.
+      Promise.resolve().then(()=>{signal.throwIfAborted();return fn();}).then(value=>{
+        if(signal.aborted)reject(signal.reason);else resolve(value);
+      },reject).finally(()=>signal.removeEventListener('abort',abort));
+    }));
+  }catch(e){throw new VenueReadError(context,e);}
+}
 /** Diagnostics must never include credential-bearing headers or URL query parameters. */
 export function redactDiagnosticText(value:string){
   return value.replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g,'[redacted]')
@@ -98,17 +123,20 @@ export function rateLimitDelay(headers:Headers,now=Date.now()):number|undefined{
   const a=delay(retry,true),b=delay(reset,false);return a===undefined?b:b===undefined?a:Math.max(a,b);
 }
 export async function rateLimited(bucket:TokenBucket,cost:number,priority:RequestPriority,retry429:boolean,send:()=>Promise<unknown>,baseBackoffMs=100,shouldBackoff:(e:HttpError)=>boolean=()=>true){
+  const signal=readDeadline.getStore();
   for(let attempt=0;;attempt++){
-    if(!bucket.tryTake(cost,priority))await bucket.take(cost,priority);
+    signal?.throwIfAborted();
+    if(!bucket.tryTake(cost,priority))await bucket.take(cost,priority,signal);
+    signal?.throwIfAborted();
     try{return await send();}catch(e){
       if(!retry429||!(e instanceof HttpError)||e.status!==429||attempt>=2||!shouldBackoff(e))throw e;
       const delay=Math.max(baseBackoffMs*2**attempt,e.retryAfterMs??0);if(delay>5000)throw e;
-      await sleep(delay);
+      await sleep(delay,undefined,{signal});
     }
   }
 }
 export async function requestJson(fetcher:typeof fetch,url:string,method:string,headers:Record<string,string>,body?:unknown,telemetry?:{venue:RestActionLatency['venue'];observe:LatencyObserver}):Promise<unknown>{
-  const options:RequestInit&{dispatcher:Agent}={method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(8000),dispatcher:restDispatcher};
+  const options:RequestInit&{dispatcher:Agent}={method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:method==="GET"?(readDeadline.getStore()??AbortSignal.timeout(8000)):AbortSignal.timeout(8000),dispatcher:restDispatcher};
   const path=new URL(url).pathname;
   const action=telemetry?restAction(path,method):undefined,trigger=action?actionTrigger():undefined;
   let result:Response;

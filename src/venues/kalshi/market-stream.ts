@@ -1,4 +1,4 @@
-import {wsReceipt} from '../../core/action-latency.js';
+import {wsReceipt,actionTrigger} from '../../core/action-latency.js';
 import { parsePrice,parseQty,qty,complement,type PriceInt,type QtyInt } from "../../core/fixed-point.js";
 import type { BookSnapshot,Level,FillEvent } from "../../core/types.js";
 import { array,object,string,nativeSocket,socketJson,type SocketFactory } from "../common.js";
@@ -16,13 +16,13 @@ function snapshot(marketId:string,yes:Map<PriceInt,QtyInt>,no:Map<PriceInt,QtyIn
 export function parseOrderbookFp(marketId:string,raw:unknown,atMs=Date.now()):BookSnapshot{
   const book=object(object(raw).orderbook_fp);return snapshot(marketId,levels(book.yes_dollars),levels(book.no_dollars),atMs);
 }
-export function parseKalshiFill(raw:unknown):FillEvent|undefined{
+export function parseKalshiFill(raw:unknown,localRecvTsMs=actionTrigger()?.localRecvTsMs):FillEvent|undefined{
   const f=object(raw);if(f.type!=="fill")return;
   const m=object(f.msg),side=m.book_side;
   if(side!=="bid"&&side!=="ask")throw new Error("unknown Kalshi fill side");
   const time=m.ts_ms??m.ts,atMs=(typeof time==='number'||typeof time==='string'&&/^\d+$/.test(time))?Number(time)*(m.ts_ms==null?1000:1):NaN,size=privateQty(m.count_fp,'Kalshi count_fp'),taker=privateFlag(m.is_taker,'Kalshi is_taker');
   if(!Number.isSafeInteger(atMs)||atMs<0||size<=0)throw new Error("invalid Kalshi fill");
-  return {venue:"kalshi",marketId:privateId(m.market_ticker??m.ticker,'Kalshi market_ticker'),orderId:privateId(m.order_id,'Kalshi order_id'),fillId:privateId(m.trade_id,'Kalshi trade_id'),side:side==="bid"?"BID":"ASK",price:privatePrice(m.yes_price_dollars,'Kalshi yes_price_dollars'),qty:size,fee:privateMoney(m.fee_cost,'Kalshi fee_cost'),atMs,maker:taker===undefined?undefined:!taker};
+  return {venue:"kalshi",marketId:privateId(m.market_ticker??m.ticker,'Kalshi market_ticker'),orderId:privateId(m.order_id,'Kalshi order_id'),fillId:privateId(m.trade_id,'Kalshi trade_id'),side:side==="bid"?"BID":"ASK",price:privatePrice(m.yes_price_dollars,'Kalshi yes_price_dollars'),qty:size,fee:privateMoney(m.fee_cost,'Kalshi fee_cost'),atMs,...(localRecvTsMs===undefined?{}:{venueFillTsMs:atMs,localRecvTsMs}),maker:taker===undefined?undefined:!taker};
 }
 export class KalshiBooks {
   private books=new Map<string,{yes:Map<PriceInt,QtyInt>;no:Map<PriceInt,QtyInt>}>();

@@ -1,3 +1,4 @@
+import {strategySettings} from '../config/strategy.js';
 import {qty,parseQty,type QtyInt} from '../core/fixed-point.js';
 import type {CanonicalContract,Quote,Venue} from '../core/types.js';
 import type {LiveTransport,BatchPlacementResult} from '../oms/live-manager.js';
@@ -11,7 +12,7 @@ import type {MarketScope} from './market-scope.js';
 import {log,logThrottled} from '../core/logger.js';
 
 type Entry={orderId:string;marketId:string};
-export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:()=>boolean,groupLimitContracts:number,managed:()=>readonly CanonicalContract[],clipMax?:QtyInt,initialWindowEndMs?:number,marketScope?:MarketScope):Promise<LiveTransport>{
+export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:()=>boolean,groupLimitContracts:number,managed:()=>readonly CanonicalContract[],clipMax?:QtyInt,initialWindowEndMs?:number,marketScope?:MarketScope,maxNetPosition=strategySettings().maxNetPosition):Promise<LiveTransport>{
   if(!Number.isInteger(groupLimitContracts)||groupLimitContracts<1||groupLimitContracts>100)throw new Error('invalid order group contracts limit');
   const routing=new KalshiExecutor(k.request,''),pe=new PolyExecutor(p.request,polyReady);
   const groups=new Map<number,{id:string;executor:KalshiExecutor}>(),attempted=new Set<number>();
@@ -63,7 +64,7 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
   }
   await ensureGroups(managed());
   return {
-    marketScope,deferCancelConfirmation:true,ensureGroups:async cs=>{if(!rotating&&(groupWindowEnd===undefined||Date.now()<groupWindowEnd))await ensureGroups(cs);},readyForQuote,trackedGroup:id=>[...groups.values()].some(g=>g.id===id),openOrders,
+    marketScope,maxNetPosition,deferCancelConfirmation:true,ensureGroups:async cs=>{if(!rotating&&(groupWindowEnd===undefined||Date.now()<groupWindowEnd))await ensureGroups(cs);},readyForQuote,trackedGroup:id=>[...groups.values()].some(g=>g.id===id),openOrders,
     async rotateGroups(contracts,windowEndMs){
       if(halted||rotating||groupWindowEnd!==undefined&&windowEndMs<=groupWindowEnd)throw new Error('invalid Kalshi group rollover');
       rotating=true;

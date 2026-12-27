@@ -21,6 +21,8 @@ export interface BatchPlacementResult {
 }
 export interface LiveTransport {
   marketScope?:MarketScope;
+  /** Live execution cap is independent of the optional quote-motion controller. */
+  maxNetPosition?:QtyInt;
   /** Set only by the exchange-free paper transport. */
   paperTrackBankroll?:boolean;
   paperQuoteCancelLeadMs?:number;
@@ -59,7 +61,7 @@ export class LiveManager{
   private readonly committed=new Map<string,bigint>();
   private readonly lastFillAt=new Map<string,number>();
   private readonly expiredPositionDeferrals=new Set<string>();
-  private motion?:QuoteMotion;private motionMaxBookAge=1500;private minStrategyClip?:QtyInt;
+  private motion?:QuoteMotion;private motionMaxBookAge=1500;private minStrategyClip?:QtyInt;private inventoryLimit?:QtyInt;
   private readonly fastInvalidated=new Set<string>();
   private readonly fastTriggers=new Map<string,ActionTrigger>();
   private readonly fair=new Map<string,{value:PriceInt;atMs:number;pricing?:PricingTelemetry}>();private readonly books=new Map<string,BookSnapshot>();
@@ -75,7 +77,7 @@ export class LiveManager{
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
   private readonly haltedReconcileErrors=new Set<string>();
   private cooldownUntil?:number;private edgeResetAt?:number;private sessionPnlBaseline=0n;
-  constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error,private readonly risk:LiveRiskConfig|false=transport.paperTrackBankroll!==undefined||transport.paperQuoteCancelLeadMs!==undefined?false:liveRiskConfig(900,{})){this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n,transport.paperTrackBankroll===true);}
+  constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error,private readonly risk:LiveRiskConfig|false=transport.paperTrackBankroll!==undefined||transport.paperQuoteCancelLeadMs!==undefined?false:liveRiskConfig(900,{})){this.inventoryLimit=transport.maxNetPosition;this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n,transport.paperTrackBankroll===true);}
   get halted(){return !!this.failure;}
   get reason(){return this.failure;}
   get adverseSelectionCooldownUntil(){return this.cooldownUntil;}
@@ -101,7 +103,7 @@ export class LiveManager{
     return scoped;
   }
   track(contracts:readonly CanonicalContract[]){for(const c of contracts){if(!this.inScope(c.venue,c.marketId)){this.halt('discovered contract outside managed market scope');return;}const k=marketKey(c.venue,c.marketId),prior=this.known.get(k);if(prior&&(prior.id!==c.id||this.transport.readyForQuote&&prior.exchangeIndex!==c.exchangeIndex&&this.registry.active.some(o=>o.contract.venue===c.venue&&o.contract.marketId===c.marketId))){this.halt('contract identity or active exchange shard changed');return;}this.known.set(k,c);}}
-  configureQuoteControls(settings:StrategySettings,maxBookAgeMs:number,minClip?:QtyInt){if(this.armed)throw new Error('quote controls must be configured before bootstrap');this.motion=new QuoteMotion(settings);this.motionMaxBookAge=maxBookAgeMs;this.minStrategyClip=minClip;}
+  configureQuoteControls(settings:StrategySettings,maxBookAgeMs:number,minClip?:QtyInt){if(this.armed)throw new Error('quote controls must be configured before bootstrap');this.inventoryLimit=qty(Math.min(settings.maxNetPosition,this.inventoryLimit??settings.maxNetPosition));this.motion=new QuoteMotion(settings);this.motionMaxBookAge=maxBookAgeMs;this.minStrategyClip=minClip;}
   setBook(book:BookSnapshot){this.books.set(marketKey(book.venue,book.marketId),book);this.motion?.book(book);}
   resetBooks(){this.books.clear();this.motion?.resetBooks();}
   observeUnderlying(source:string,value:number){this.motion?.spot(source,value);}
@@ -191,6 +193,7 @@ export class LiveManager{
   }
   private deferMaintenanceRead(e:unknown){return this.maintenancePending()&&transientReadError(e);}
   onFill(f:FillEvent){
+    if(f.localRecvTsMs===undefined&&this.risk)f={...f,venueFillTsMs:f.venueFillTsMs??f.atMs,localRecvTsMs:this.now()};
     const seen=this.key(f.venue,f.fillId);if(this.seen.has(seen))return;
     try{
       if(!this.acceptsPrivateMarket(f.venue,f.marketId,f.orderId))return;
@@ -203,6 +206,7 @@ export class LiveManager{
       const amount=notional(o.side==='BID'?o.price:complement(o.price),f.qty);this.capital.fill(o.clientId,amount);
       this.committed.set(market,(this.committed.get(market)??0n)+amount);
       const d=f.side==='BID'?f.qty:-f.qty;this.net.set(o.contract.id,qty((this.net.get(o.contract.id)??0)+d));this.venueNet.set(market,qty((this.venueNet.get(market)??0)+d));this.seen.add(seen);
+      if(this.inventoryLimit!==undefined&&(Math.abs(this.net.get(o.contract.id)!)>this.inventoryLimit||Math.abs(this.venueNet.get(market)!)>this.inventoryLimit))this.halt('inventory position cap exceeded after execution');
       // Use the local acceptance clock, not an exchange timestamp or a duplicate WS replay.
       this.lastFillAt.set(market,this.now());
       if(f.venue==='polymarket-us'&&f.fee>0n&&f.maker!==true){this.report('PolyUS positive execution fee: liquidity='+String(f.maker)+' fee_micros='+f.fee);this.ledger.record('poly-fee:'+f.fillId,'unexpected_execution_fee',this.now(),{orderId:f.orderId,fee:f.fee,maker:f.maker});}
@@ -258,11 +262,17 @@ export class LiveManager{
     this.capital.release(q.clientId);
     this.report((q.contract.venue==='kalshi'?'Post-only quote rejected; skipping ':'PolyUS processing delay rejected quote; skipping until fresh quote tick ')+JSON.stringify({venue:q.contract.venue,market:q.contract.marketId,price:q.price,clientId:q.clientId,...errorDetails(e)}));
   }
+  private inventoryRoom(q:Pick<Quote,'contract'|'side'>,excludeClientId?:string){
+    return this.inventoryLimit===undefined?Infinity:inventoryRoom(q,this.net,this.venueNet,this.registry.active.filter(o=>o.clientId!==excludeClientId),this.inventoryLimit);
+  }
   private async placeMany(candidates:readonly Quote[],ready:(q?:Quote)=>boolean){
     const quotes:Quote[]=[],epochs=new Map<string,number>();
     if(this.quoteBlocked||!this.armed)return;
     for(const candidate of candidates){
-      const q=this.motion?capQuote(candidate,inventoryRoom(candidate,this.net,this.venueNet,this.registry.active,this.motion.settings.maxNetPosition),this.minStrategyClip??candidate.contract.minimumQty):candidate;
+      // The registry submission below is the reservation. It is synchronous and
+      // happens before any REST await, so parallel venues and in-flight cancels
+      // both count their full remaining size until authoritative fill/terminal state.
+      const q=this.inventoryLimit===undefined?candidate:capQuote(candidate,this.inventoryRoom(candidate),this.minStrategyClip??candidate.contract.minimumQty);
       if(!q||!ready(candidate)||this.motion&&!this.freshQuoteBooks(q)||this.transport.readyForQuote?.(q)===false||(this.transport.paperQuoteCancelLeadMs!==undefined&&!this.beforeCutoff(q))||this.quoteBlocked||!this.capital.reserve(q))continue;
       try{this.registry.submit([q],this.now());}catch(e){this.capital.release(q.clientId);throw e;}
       this.motion?.capture(q,this.contracts,this.now(),this.motionMaxBookAge);
@@ -366,7 +376,7 @@ export class LiveManager{
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
       const cancel:OrderState[]=[],reductions:{order:OrderState;target:QtyInt}[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));
-        if(!w||w.price!==o.price||this.quoteBlocked||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
+        if(!w||w.price!==o.price||o.remaining>this.inventoryRoom(o,o.clientId)||this.quoteBlocked||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
         else if(w.qty<o.remaining){
           if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status))reductions.push({order:o,target:w.qty});
           else if(!this.reducing.has(o.clientId))cancel.push(o);

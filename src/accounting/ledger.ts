@@ -62,7 +62,10 @@ export class Ledger{
         return changed;
       };
       const migrated=addColumns("pnl",{venue:"TEXT",market:"TEXT",fill_id:"TEXT"});
-      addColumns("fills",{order_id:"TEXT",window_start_ms:"INTEGER",window_end_ms:"INTEGER",seconds_to_expiry:"REAL",fair_at_ms:"INTEGER",fair_age_ms:"INTEGER",book_at_ms:"INTEGER",book_age_ms:"INTEGER",book_bid:"INTEGER",book_ask:"INTEGER",book_mid:"REAL",quote_created_at_ms:"INTEGER",quote_age_ms:"INTEGER",sigma_1s:"REAL",brti_price:"REAL",strike:"REAL",tau_eff:"REAL",model_df:"REAL"});
+      const fillMigrated=addColumns("fills",{order_id:"TEXT",window_start_ms:"INTEGER",window_end_ms:"INTEGER",seconds_to_expiry:"REAL",fair_at_ms:"INTEGER",fair_age_ms:"INTEGER",book_at_ms:"INTEGER",book_age_ms:"INTEGER",book_bid:"INTEGER",book_ask:"INTEGER",book_mid:"REAL",quote_created_at_ms:"INTEGER",quote_age_ms:"INTEGER",sigma_1s:"REAL",brti_price:"REAL",strike:"REAL",tau_eff:"REAL",model_df:"REAL",venue_fill_ts_ms:"INTEGER",local_recv_ts_ms:"INTEGER",age_clock_anomaly:"INTEGER"});
+      // Legacy rows have no reliable receipt clock. Do not backfill one or change at_ms.
+      // Sanitize only previously negative diagnostics, retaining an explicit anomaly flag.
+      if(fillMigrated)this.db.exec('UPDATE fills SET age_clock_anomaly=1,fair_age_ms=MAX(0,fair_age_ms),book_age_ms=MAX(0,book_age_ms),quote_age_ms=MAX(0,quote_age_ms) WHERE fair_age_ms<0 OR book_age_ms<0 OR quote_age_ms<0');
       addColumns('run_config',{paper_fill_model:'TEXT',paper_place_latency_ms:'INTEGER',paper_cancel_latency_ms:'INTEGER',paper_track_bankroll:'INTEGER',paper_hard_expiry_cutoff:'INTEGER',quote_cancel_lead_ms:'INTEGER',poly_quote_cancel_lead_ms:'INTEGER',gamma_protect_wings:'INTEGER'});
       if(migrated){
         // Only backfill unambiguous exact fill-ID links, never infer an attribution from timestamps.
@@ -108,10 +111,21 @@ export class Ledger{
     return this.transaction(()=>{
       const b=context.book?.venue===f.venue&&context.book?.marketId===f.marketId?context.book:undefined;
       const bid=b?.bids[0]?.price,ask=b?.asks[0]?.price,end=context.contract?.windowEndMs;
-      if(!this.record(id,"fill",f.atMs,{...f,fair,book_mid:bid===undefined||ask===undefined?null:(bid+ask)/2}))return false;
-      const age=(at:number|undefined)=>at===undefined?null:f.atMs-at;
+      // Historical/simulated fills use their event clock when no live receipt exists.
+      // at_ms and PnL/markout clocks retain their legacy exchange-time semantics.
+      const venueTs=f.venueFillTsMs??f.atMs,recvTs=f.localRecvTsMs??f.atMs;
+      if(!Number.isSafeInteger(venueTs)||venueTs<0||!Number.isSafeInteger(recvTs)||recvTs<0)throw new Error("invalid fill timestamp");
+      let anomaly=venueTs>recvTs;
+      const age=(at:number|undefined)=>{
+        if(at===undefined)return null;
+        if(!Number.isFinite(at)||at<0){anomaly=true;return null;}
+        if(recvTs<at){anomaly=true;return 0;}
+        return Math.floor(recvTs-at);
+      };
+      const fairAge=age(context.fairAtMs),bookAge=age(b?.atMs),quoteAge=age(context.quoteCreatedAtMs);
+      if(!this.record(id,"fill",f.atMs,{...f,venueFillTsMs:venueTs,localRecvTsMs:recvTs,age_clock_anomaly:anomaly,fair,book_mid:bid===undefined||ask===undefined?null:(bid+ask)/2}))return false;
       const model=context.pricing;
-      this.write("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms,sigma_1s,brti_price,strike,tau_eff,model_df) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,f.atMs,f.venue,f.marketId,f.side,f.qty,f.price,fair,String(notional(f.price,f.qty)),f.orderId,context.contract?.windowStartMs??null,end??null,end===undefined?null:(end-f.atMs)/1000,context.fairAtMs??null,age(context.fairAtMs),b?.atMs??null,age(b?.atMs),bid??null,ask??null,bid===undefined||ask===undefined?null:(bid+ask)/2,context.quoteCreatedAtMs??null,age(context.quoteCreatedAtMs),model?.sigma1s??null,model?.brtiPrice??null,model?.strike??null,model?.tauEff??null,model?.modelDf??null);
+      this.write("INSERT INTO fills(id,at_ms,venue,market,side,qty,price,fair,volume,order_id,window_start_ms,window_end_ms,seconds_to_expiry,fair_at_ms,fair_age_ms,book_at_ms,book_age_ms,book_bid,book_ask,book_mid,quote_created_at_ms,quote_age_ms,sigma_1s,brti_price,strike,tau_eff,model_df,venue_fill_ts_ms,local_recv_ts_ms,age_clock_anomaly) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,f.atMs,f.venue,f.marketId,f.side,f.qty,f.price,fair,String(notional(f.price,f.qty)),f.orderId,context.contract?.windowStartMs??null,end??null,end===undefined?null:(end-f.atMs)/1000,context.fairAtMs??null,fairAge,b?.atMs??null,bookAge,bid??null,ask??null,bid===undefined||ask===undefined?null:(bid+ask)/2,context.quoteCreatedAtMs??null,quoteAge,model?.sigma1s??null,model?.brtiPrice??null,model?.strike??null,model?.tauEff??null,model?.modelDf??null,venueTs,recvTs,Number(anomaly));
       const direction=f.side==="BID"?1n:-1n;
       const attribution={venue:f.venue,market:f.marketId,fillId:id};
       this.addPnl(id+":spread",f.atMs,"spread_pnl",direction*BigInt(fair-f.price)*BigInt(f.qty),attribution);
