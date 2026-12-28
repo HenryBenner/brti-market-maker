@@ -4,7 +4,7 @@ import {Ledger} from '../src/accounting/ledger.js';
 import {LiveManager,type LiveTransport} from '../src/oms/live-manager.js';
 import {price,qty} from '../src/core/fixed-point.js';
 import type {FillEvent,Position,Venue} from '../src/core/types.js';
-import type {AccountSnapshot,OrderObservation} from '../src/venues/account.js';
+import {positionRecoveryEvidence,type AccountSnapshot,type OrderObservation} from '../src/venues/account.js';
 import {HttpError} from '../src/venues/common.js';
 import {contract,quote} from './helpers.js';
 
@@ -157,3 +157,68 @@ for(const venue of ['kalshi','polymarket-us'] as const){
     assert(h.m.halted);assert.match(h.m.reason!,/position discrepancy .*ledger=100, venue=200/);
   });
 }
+
+for(const venue of ['kalshi','polymarket-us'] as const){
+  test(venue+' position mismatch pauses the market, pulls REST evidence and resumes after a delayed verified fill',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());
+    const resting=quote(venue,{clientId:'delayed',contract:h.c,side:'BID',price:price(3800),qty:qty(100)});
+    await h.m.quote([resting],()=>true);h.at(9020);
+    h.positions([h.position(100)]);
+    h.transport.deferCancelConfirmation=true;
+    let cancels=0,pulls=0,accountReads=0;
+    h.transport.cancel=async(v,id,market)=>{assert.equal(v,venue);assert.equal(id,'oid:delayed');assert.equal(market,h.c.marketId);cancels++;};
+    h.transport.accounts=async()=>{accountReads++;return h.accounts();};
+    const available=h.m.capital.available(venue);
+    h.transport.positionRecoveryEvidence=async(v,market,sinceMs)=>{
+      assert.equal(v,venue);assert.equal(market,h.c.marketId);assert.equal(sinceMs,h.c.windowStartMs);pulls++;
+      assert.equal(cancels,1);assert.equal(h.m.registry.get('delayed')!.status,'CANCEL_PENDING');
+      assert.equal(h.m.capital.available(venue),available);
+      await h.m.quote([quote(venue,{clientId:'blocked',contract:h.c,side:'ASK',price:price(6200),qty:qty(100)})],()=>true);
+      assert.equal(h.m.registry.get('blocked'),undefined);
+      h.m.onFill({venue,marketId:h.c.marketId,orderId:'oid:delayed',fillId:'delayed-fill',side:'BID',price:resting.price,qty:qty(100),fee:0n,atMs:9020,maker:true});
+      return {venueQty:qty(100),recentFillCount:1};
+    };
+    assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);assert.equal(h.emergencies(),0);assert.equal(pulls,1);assert.equal(accountReads,2);
+    assert.equal(h.m.venueNet.get(h.key),100);
+    assert(h.logs.some(s=>s.startsWith('position_discrepancy_retry ')&&s.includes('"ledger":0')&&s.includes('"venue_qty":100')));
+    assert(h.logs.some(s=>s.startsWith('position_discrepancy_reconciled ')&&s.includes('"ledger":100')&&s.includes('"venue_qty":100')));
+    await h.m.quote([quote(venue,{clientId:'resumed',contract:h.c,side:'ASK',price:price(6200),qty:qty(100)})],()=>true);
+    assert(h.m.registry.get('resumed'));
+  });
+  test(venue+' persistent position mismatch still hard-halts after exactly two forced retries',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());h.positions([h.position(100)]);h.at(9020);
+    let pulls=0,accountReads=0;
+    h.transport.accounts=async()=>{accountReads++;return h.accounts();};
+    // Even a matching targeted read cannot override the full position snapshot.
+    h.transport.positionRecoveryEvidence=async()=>{pulls++;assert(!h.m.halted);return {venueQty:qty(0),recentFillCount:1};};
+    assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert.equal(pulls,2);assert.equal(accountReads,3);assert(h.m.halted);assert.equal(h.emergencies(),1);
+    assert.match(h.m.reason!,/position discrepancy .*ledger=0, venue=100/);
+    assert.equal(h.logs.filter(s=>s.startsWith('position_discrepancy_retry ')).length,2);
+    assert(!h.logs.some(s=>s.startsWith('position_discrepancy_reconciled ')));
+    assert.equal(h.m.venueNet.get(h.key)??0,0);
+  });
+  test(venue+' stale REST position clears on the next full account snapshot without a synthetic fill',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());h.positions([h.position(100)]);
+    let pulls=0;
+    h.transport.positionRecoveryEvidence=async()=>{pulls++;h.positions([]);return {venueQty:qty(0),recentFillCount:0};};
+    assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);assert.equal(pulls,1);
+    assert.equal(h.m.venueNet.get(h.key)??0,0);assert(h.logs.some(s=>s.startsWith('position_discrepancy_reconciled ')));
+  });
+  test(venue+' forced position recovery read failure remains fail-closed',async t=>{
+    const h=harness(venue);t.after(()=>h.l.close());h.positions([h.position(100)]);
+    h.transport.positionRecoveryEvidence=async()=>{throw new HttpError(401,'GET','/positions');};
+    assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
+    assert(h.m.halted);assert.match(h.m.reason!,/401/);
+  });
+}
+test('Kalshi position recovery evidence reads recent fills and positions on the affected ticker only',async()=>{
+  const paths:string[]=[],market='KXBTC15M-test';
+  const result=await positionRecoveryEvidence({request:async(method,path)=>{
+    assert.equal(method,'GET');paths.push(path);
+    return path.includes('/fills?')?{fills:[{fill_id:'recent-fill'}]}:{market_positions:[{ticker:market,position_fp:'1.00'}],cursor:''};
+  }},{request:async()=>{throw new Error('unexpected PolyUS call');}},'kalshi',market,1234000);
+  assert.deepEqual(result,{venueQty:100,recentFillCount:1});assert.equal(paths.length,2);
+  assert(paths.some(p=>p.includes('/fills?')&&p.includes('ticker='+market)&&p.includes('min_ts=1234')));
+  assert(paths.some(p=>p.includes('/positions?')&&p.includes('ticker='+market)));
+});

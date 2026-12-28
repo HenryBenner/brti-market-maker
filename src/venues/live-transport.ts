@@ -9,7 +9,7 @@ import {KalshiCreateSkipped,type CreateSkipReason} from './kalshi/create-guard.j
 import type {KalshiClient} from './kalshi/client.js';
 import {PolyExecutor} from './polymarket-us/executor.js';
 import type {PolyClient} from './polymarket-us/client.js';
-import {kalshiAccount,polyAccount,orderStatus,kalshiRecentOrders,kalshiOpenOrders,polyOpenOrders,polyRecentTradeCount,type OrderObservation} from './account.js';
+import {kalshiAccount,polyAccount,orderStatus,kalshiRecentOrders,kalshiOpenOrders,polyOpenOrders,polyRecentTradeCount,positionRecoveryEvidence,type OrderObservation} from './account.js';
 import type {MarketScope} from './market-scope.js';
 import {log,logThrottled} from '../core/logger.js';
 
@@ -133,6 +133,7 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
     async place(q:Quote){check(q);if(q.contract.venue==='kalshi')return string(object(await executor(q).create(q)).order_id);const ids=array(object(await pe.create([q])).createdOrderIds);if(ids.length!==1)throw new Error('ambiguous PolyUS order response');return string(ids[0]);},
     cancel(venue:Venue,id:string,market:string){requireScope(venue,market);return venue==='kalshi'?routing.cancel(id,market,halted?'emergency':true):cancelEntries(venue,[{orderId:id,marketId:market}],halted?'emergency':true);},
     inspect:(venue,id)=>orderStatus(k,p,venue,id,halted?'emergency':true),accounts,
+    positionRecoveryEvidence:(venue,market,sinceMs)=>{requireScope(venue,market);return positionRecoveryEvidence(k,p,venue,market,sinceMs);},
     async reconcileCreate(orders){
       const matched=new Map<string,OrderObservation>(),byMarket=new Map<string,typeof orders[number][]>();
       for(const o of orders){requireScope(o.contract.venue,o.contract.marketId);const key=o.contract.venue+':'+o.contract.marketId,xs=byMarket.get(key)??[];xs.push(o);byMarket.set(key,xs);}

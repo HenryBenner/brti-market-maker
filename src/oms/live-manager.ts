@@ -6,8 +6,8 @@ import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
 import {scopedAccounts,type MarketScope} from '../venues/market-scope.js';
-import type {AccountSnapshot,OrderObservation} from '../venues/account.js';
-import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,type HttpError} from '../venues/common.js';
+import type {AccountSnapshot,OrderObservation,PositionRecoveryEvidence} from '../venues/account.js';
+import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,sleepMs,type HttpError} from '../venues/common.js';
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 import {KalshiCreateSkipped,type CreateSkipReason} from '../venues/kalshi/create-guard.js';
@@ -43,14 +43,17 @@ export interface LiveTransport {
   inspect(venue:Venue,id:string):Promise<OrderObservation>;
   emergency():Promise<unknown>;
   accounts():Promise<AccountSnapshot[]>;
+  /** Read-only evidence. Never manufacture an execution or install balances from this pull. */
+  positionRecoveryEvidence?(venue:Venue,market:string,sinceMs:number):Promise<PositionRecoveryEvidence>;
 }
 const isTerminal=(o:OrderState)=>['FILLED','CANCELED','REJECTED','EXPIRED'].includes(o.status);
 const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+':'+q.side;
 const POSITION_READ_LAG_MS=5000; // Same bounded grace as fresh order-status 404s.
+const POSITION_RETRY_ATTEMPTS=2,POSITION_RETRY_WAIT_MS=1500;
 const EXPIRED_POSITION_GRACE_MS=600_000; // Bounded from the actual market close, never extended by a fill.
 class PositionDiscrepancyError extends Error{
   readonly diagnosticKey:string;
-  constructor(reason:string,ledgerNetYes:number,venueNetYes:number,lastFillAgeMs:number|null,expiredAgeMs?:number){
+  constructor(reason:string,readonly venue:Venue,readonly market:string,readonly ledgerNetYes:number,readonly venueNetYes:number,readonly lastFillAgeMs:number|null,readonly expiredAgeMs?:number){
     const diagnosticKey=reason+' (ledger='+ledgerNetYes+', venue='+venueNetYes;
     super(diagnosticKey+', lastFillAgeMs='+lastFillAgeMs+(expiredAgeMs===undefined?'':', expiredAgeMs='+expiredAgeMs)+')');this.diagnosticKey=diagnosticKey;
   }
@@ -63,6 +66,7 @@ export class LiveManager{
   private readonly committed=new Map<string,bigint>();
   private readonly lastFillAt=new Map<string,number>();
   private readonly expiredPositionDeferrals=new Set<string>();
+  private readonly positionRecovery=new Map<string,{venue:Venue;market:string;startedAt:number;attempts:number}>();
   private motion?:QuoteMotion;private motionMaxBookAge=1500;private minStrategyClip?:QtyInt;private inventoryLimit?:QtyInt;
   private gammaPolicy?:GammaPolicy;
   private readonly expiryFair=new Map<string,number>();
@@ -124,8 +128,9 @@ export class LiveManager{
     this.expiryFair.set(c.id,fair);
     if(this.expiryBlocked({contract:c}))this.fastPull(this.registry.active.filter(o=>o.contract.id===c.id),'expiry gamma pause');
   }
-  private freshQuoteCooling(q:Quote){return this.fillCooling(q)||this.expiryBlocked(q)||this.motion?.postMoveBlocked(this.now())===true;}
-  get defenseCooldowns(){const now=this.now();return {postMoveUntilMs:this.motion?.postMoveCooldownUntil(now),crossVenueFillUntilMs:Object.fromEntries([...this.fillCooldowns].filter(([,until])=>until>now))};}
+  private positionPaused(q:Pick<Quote,'contract'>){return this.positionRecovery.has(marketKey(q.contract.venue,q.contract.marketId));}
+  private freshQuoteCooling(q:Quote){return this.positionPaused(q)||this.fillCooling(q)||this.expiryBlocked(q)||this.motion?.postMoveBlocked(this.now())===true;}
+  get defenseCooldowns(){const now=this.now();return {postMoveUntilMs:this.motion?.postMoveCooldownUntil(now),crossVenueFillUntilMs:Object.fromEntries([...this.fillCooldowns].filter(([,until])=>until>now)),positionRecovery:[...this.positionRecovery.values()]};}
   /** Dispatch through the same confirmed, priority cancel path as midpoint/spot motion. */
   private fastPull(orders:readonly OrderState[],source:string){
     if(this.halted||!orders.length)return;
@@ -224,13 +229,13 @@ export class LiveManager{
         }
         return;
       }
-      throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,ledgerNetYes,venueNetYes,lastFillAgeMs,expiredAgeMs);
+      throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,venue,market,ledgerNetYes,venueNetYes,lastFillAgeMs,expiredAgeMs);
     }
-    if(this.freshPositionRead(lastFillAgeMs)){
+    if(!this.positionRecovery.has(key)&&this.freshPositionRead(lastFillAgeMs)){
       this.report('Deferring position discrepancy during async read lag '+JSON.stringify({venue,market,ledgerNetYes,venueNetYes,lastFillAgeMs,missing,quantityUnit:'0.01 contract'}));
       return;
     }
-    throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,ledgerNetYes,venueNetYes,lastFillAgeMs);
+    throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,venue,market,ledgerNetYes,venueNetYes,lastFillAgeMs);
   }
   private deferMaintenanceRead(e:unknown){return this.maintenancePending()&&transientReadError(e);}
   onFill(f:FillEvent){
@@ -352,7 +357,7 @@ export class LiveManager{
       if(failure)throw failure.error;
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
       for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectCreate(q,e);}
-      await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.fillCooling(q)||this.expiryBlocked(q)||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
+      await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.positionPaused(q)||this.fillCooling(q)||this.expiryBlocked(q)||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
     }catch(e){
       this.report('Order create failed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));
       // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
@@ -426,11 +431,11 @@ export class LiveManager{
       if(wanted.some(q=>!this.inScope(q.contract.venue,q.contract.marketId)))throw new Error('quote outside managed market scope');
       // Depletion is venue-local, not an OMS integrity failure. Cancel that
       // venue's outstanding orders while preserving the other venue's quotes.
-      wanted=wanted.filter(q=>this.transport.readyForQuote?.(q)!==false&&this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
+      wanted=wanted.filter(q=>!this.positionPaused(q)&&this.transport.readyForQuote?.(q)!==false&&this.capital.paperBankroll(q.contract.venue)!==0n&&(this.transport.paperQuoteCancelLeadMs===undefined||this.beforeCutoff(q)));
       assertNonCrossing(wanted);const bySlot=new Map(wanted.map(q=>[slot(q),q]));if(bySlot.size!==wanted.length)throw new Error('duplicate quote slot');
       const cancel:OrderState[]=[],reductions:{order:OrderState;target:QtyInt}[]=[];
       for(const o of this.registry.active){const w=bySlot.get(slot(o));
-        if(!w||w.price!==o.price||o.remaining>this.inventoryRoom(o,o.clientId)||this.quoteBlocked||this.fillCooling(o)||this.expiryBlocked(o)||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
+        if(!w||w.price!==o.price||o.remaining>this.inventoryRoom(o,o.clientId)||this.quoteBlocked||this.positionPaused(o)||this.fillCooling(o)||this.expiryBlocked(o)||this.fastInvalidated.has(o.clientId)||this.motionReason(o)||!ready()||!ready(w))cancel.push(o);
         else if(w.qty<o.remaining){
           if(this.transport.decrease&&o.contract.venue==='kalshi'&&o.venueOrderId&&['RESTING','PARTIAL'].includes(o.status))reductions.push({order:o,target:w.qty});
           else if(!this.reducing.has(o.clientId))cancel.push(o);
@@ -454,10 +459,48 @@ export class LiveManager{
       }));
     }catch(e){const detail=errorDetails(e);this.report('Quote invariant failed '+JSON.stringify(detail));this.halt(detail.message);}finally{this.busy=false;}
   }
+  private async retryPosition(e:PositionDiscrepancyError){
+    const key=marketKey(e.venue,e.market),c=this.known.get(key);
+    // Only retry a managed, active market. Expired settlement grace and
+    // unknown-market discrepancies retain their original fail-closed policy.
+    if(this.halted||!this.transport.positionRecoveryEvidence||!c||this.now()>=c.windowEndMs||e.expiredAgeMs!==undefined||e.lastFillAgeMs!==null&&e.lastFillAgeMs<0)return false;
+    let recovery=this.positionRecovery.get(key);
+    if(!recovery){recovery={venue:e.venue,market:e.market,startedAt:this.now(),attempts:0};this.positionRecovery.set(key,recovery);}
+    if(recovery.attempts>=POSITION_RETRY_ATTEMPTS)return false;
+    recovery.attempts++;
+    // Block reposts synchronously before dispatching cancels. In-flight creates
+    // are invalidated and pulled on acknowledgement, with reservations intact.
+    this.fastPull(this.registry.active.filter(o=>marketKey(o.contract.venue,o.contract.marketId)===key),'position_discrepancy_retry');
+    const data={venue:e.venue,market:e.market,ledger:e.ledgerNetYes,venue_qty:e.venueNetYes,lastFillAgeMs:e.lastFillAgeMs,attempt:recovery.attempts,maxAttempts:POSITION_RETRY_ATTEMPTS,quantityUnit:'0.01 contract'};
+    this.ledger.recordAudit('position-retry:'+key+':'+recovery.startedAt+':'+recovery.attempts,'position_discrepancy_retry',this.now(),data);
+    this.report('position_discrepancy_retry '+JSON.stringify(data));
+    // Pull diagnostic fills/positions immediately while giving the private feed
+    // a brief chance to catch up. Only the normal verified reconciliation can
+    // subsequently clear the pause; REST trade counts never change the ledger.
+    const [evidence]=await Promise.all([this.transport.positionRecoveryEvidence(e.venue,e.market,c.windowStartMs),sleepMs(POSITION_RETRY_WAIT_MS)]);
+    this.report('Position discrepancy REST evidence '+JSON.stringify({...data,restVenueQty:evidence.venueQty,recentFillCount:evidence.recentFillCount}));
+    return !this.halted;
+  }
   async reconcile(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>,cleanRolloverFromMs?:number){
     if(!this.armed)return false;
-    const startedAt=this.now();
     try{
+      for(;;){
+        try{return await this.reconcileOnce(resolveSettlement,cleanRolloverFromMs);}
+        catch(e){if(!(e instanceof PositionDiscrepancyError)||!await this.retryPosition(e))throw e;}
+      }
+    }catch(e){
+      const detail=errorDetails(e);
+      const diagnosticKey=e instanceof PositionDiscrepancyError?e.diagnosticKey:detail.message;
+      if(!this.halted){this.report('Account reconciliation failed '+JSON.stringify(detail));if(!this.deferMaintenanceRead(e)){this.haltedReconcileErrors.add(diagnosticKey);this.halt(detail.message);}}
+      else if(detail.message!==this.reason&&!this.haltedReconcileErrors.has(diagnosticKey)){
+        // Preserve new shutdown/cleanup diagnostics without repeating the original halt every tick.
+        this.haltedReconcileErrors.add(diagnosticKey);this.report('Post-halt reconciliation issue '+JSON.stringify(detail));
+      }
+      return false;
+    }
+  }
+  private async reconcileOnce(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>,cleanRolloverFromMs?:number){
+      const startedAt=this.now();
       const deferred=new Set<string>();
       const inspect=async(o:OrderState)=>{
         const key=this.key(o.contract.venue,o.venueOrderId!);
@@ -508,11 +551,12 @@ export class LiveManager{
       }
       if(accounts.length!==2||new Set(accounts.map(a=>a.venue)).size!==2)throw new Error('incomplete account reconciliation snapshot');
       if(before!==this.registry.all.reduce((n,o)=>n+o.filled,0))return false;
-      if(!positionDeferred){
+      const installSnapshot=!positionDeferred&&(!this.positionRecovery.size||positionsVerified);
+      if(installSnapshot){
         for(const a of accounts)this.capital.updateBalance(a.venue,a.total,a.free);
         for(const {contract,yes} of settlements.values())this.settle(contract,yes);
       }
-      if(!positionDeferred&&this.registry.active.length===0&&this.ledger.positions().every(p=>p.net===0)){
+      if(installSnapshot&&this.registry.active.length===0&&this.ledger.positions().every(p=>p.net===0)){
         if(this.transport.marketScope){
           // Cash and asset value are account-wide, not market-attributed. Once external
           // exposure/activity is seen, its settlement can change equity even after it disappears.
@@ -550,17 +594,17 @@ export class LiveManager{
       }
       // Group rollover cannot reuse a snapshot taken before the boundary or one
       // that skipped position verification during in-flight exchange activity.
-      return complete&&(cleanRolloverFromMs===undefined||startedAt>=cleanRolloverFromMs&&positionsVerified&&clean&&!this.ahead.size&&!this.reducing.size&&!this.cancelling.size&&!this.unknownObs.size&&!this.bufferedFills.size);
-    }catch(e){
-      const detail=errorDetails(e);
-      const diagnosticKey=e instanceof PositionDiscrepancyError?e.diagnosticKey:detail.message;
-      if(!this.halted){this.report('Account reconciliation failed '+JSON.stringify(detail));if(!this.deferMaintenanceRead(e)){this.haltedReconcileErrors.add(diagnosticKey);this.halt(detail.message);}}
-      else if(detail.message!==this.reason&&!this.haltedReconcileErrors.has(diagnosticKey)){
-        // Preserve new shutdown/cleanup diagnostics without repeating the original halt every tick.
-        this.haltedReconcileErrors.add(diagnosticKey);this.report('Post-halt reconciliation issue '+JSON.stringify(detail));
+      if(!this.halted&&positionsVerified&&complete&&!this.maintenancePending()&&!this.ahead.size&&!this.unknownObs.size&&!this.bufferedFills.size){
+        for(const [key,recovery] of this.positionRecovery){
+          const a=accounts.find(a=>a.venue===recovery.venue)!;
+          const venueQty=a.positions.find(p=>p.marketId===recovery.market)?.netYes??0,ledgerQty=this.venueNet.get(key)??0;
+          if(ledgerQty!==venueQty||this.hasMarketOpenOrders(recovery.venue,recovery.market,a.orders)||this.placing.has(recovery.venue))continue;
+          const data={venue:recovery.venue,market:recovery.market,ledger:ledgerQty,venue_qty:venueQty,attempts:recovery.attempts,elapsedMs:this.now()-recovery.startedAt,quantityUnit:'0.01 contract'};
+          this.ledger.recordAudit('position-reconciled:'+key+':'+recovery.startedAt,'position_discrepancy_reconciled',this.now(),data);
+          this.report('position_discrepancy_reconciled '+JSON.stringify(data));this.positionRecovery.delete(key);
+        }
       }
-      return false;
-    }
+      return complete&&!this.positionRecovery.size&&(cleanRolloverFromMs===undefined||startedAt>=cleanRolloverFromMs&&positionsVerified&&clean&&!this.ahead.size&&!this.reducing.size&&!this.cancelling.size&&!this.unknownObs.size&&!this.bufferedFills.size);
   }
   settle(c:CanonicalContract,yes:boolean){
     const key=marketKey(c.venue,c.marketId);if(this.settled.has(key)||this.registry.active.some(o=>marketKey(o.contract.venue,o.contract.marketId)===key))return;
