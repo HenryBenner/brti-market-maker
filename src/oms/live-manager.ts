@@ -426,7 +426,7 @@ export class LiveManager{
       const trigger=chunk.map(o=>this.fastTriggers.get(o.clientId)).filter((x):x is ActionTrigger=>!!x).sort((a,b)=>(a.t_ws_recv??Infinity)-(b.t_ws_recv??Infinity))[0]??actionTrigger()??{source:'non_ws',t_ws_recv:null};
       const task=withActionTrigger(trigger,async()=>{
         let acknowledged=false,cancelError:unknown;
-        try{if(this.transport.cancelBatch&&chunk.length>1)await this.transport.cancelBatch(venue,chunk);else await this.transport.cancel(venue,chunk[0].venueOrderId!,chunk[0].contract.marketId);acknowledged=true;}catch(e){cancelError=e;this.report('Cancel acknowledgement failed; checking authoritative state '+JSON.stringify({venue,orders:chunk.map(o=>({orderId:o.venueOrderId,market:o.contract.marketId})),...errorDetails(e)}));}
+        try{if(this.transport.cancelBatch&&chunk.length>1)await this.transport.cancelBatch(venue,chunk);else await this.transport.cancel(venue,chunk[0].venueOrderId!,chunk[0].contract.marketId);acknowledged=true;}catch(e){cancelError=e;const detail=errorDetails(e);this.report('Cancel acknowledgement failed; checking authoritative state '+JSON.stringify({venue,orders:chunk.map(o=>({orderId:o.venueOrderId,market:o.contract.marketId})),...detail}));if([401,403].includes(Number(detail.status)))this.halt('cancel authentication failed: '+detail.message);}
         for(const o of chunk)if(this.registry.get(o.clientId)?.status==='CANCEL_PENDING')this.cancelSent.set(o.clientId,this.now());
         if(!acknowledged||!this.transport.deferCancelConfirmation)await Promise.all(chunk.map(async o=>{try{if(!isTerminal(this.registry.get(o.clientId)!))this.onOrder(await this.inspectOrder(o));}catch(e){
           const detail=errorDetails(e);this.report('Cancel verification failed '+JSON.stringify({...detail,venue,orderId:o.venueOrderId,market:o.contract.marketId}));
@@ -648,18 +648,20 @@ export class LiveManager{
           // settlement. Require the result when a previously unverified zero
           // position is first observed after the boundary.
           if(q.needsReconciliation&&this.now()>=q.windowEndMs&&(startedAt<q.windowEndMs||venueQty===0&&ledgerQty===0&&!this.settled.has(key)))continue;
-          if(q.needsReconciliation&&startedAt>=q.windowEndMs&&venueQty===0&&ledgerQty===0){
-            // At flat dedicated accounts, reconcile settlement equity too.
+          if((q.needsReconciliation||startedAt>=q.windowEndMs)&&venueQty===0&&ledgerQty===0){
+            // At flat dedicated accounts, reconcile equity for both active
+            // position recovery and settlement.
             // If there is an unexplained loss, include it in the session risk
             // backstop and keep the venue locked instead of inventing fills.
             if(this.sharedVenues.has(q.venue)&&q.requiresEquityProof)continue;
             if(!this.sharedVenues.has(q.venue)){
-            if(a.positions.some(p=>p.netYes!==0)||a.orders.length||this.registry.active.some(o=>o.contract.venue===q.venue)||this.ledger.positions().some(p=>p.venue===q.venue&&p.net!==0))continue;
-            const pnl=this.ledger.summary(0,{venue:q.venue}),gap=a.total-(this.initial.get(q.venue)??a.total)-pnl.spread_pnl-pnl.inventory_pnl-pnl.fees_pnl;
-            if(gap!==0n){
-              if(q.equityGapMicros!==String(gap)){q.equityGapMicros=String(gap);this.ledger.recordAudit('quarantine-equity:'+key+':'+this.now(),'market_quarantine_equity_gap',this.now(),{...q});this.report('market_quarantine_equity_gap '+JSON.stringify(q));}
-              this.quarantineEquityLoss.set(q.venue,gap<0n?-gap:0n);continue;
-            }
+              if(a.positions.some(p=>p.netYes!==0)||a.orders.length||this.registry.active.some(o=>o.contract.venue===q.venue)||this.ledger.positions().some(p=>p.venue===q.venue&&p.net!==0))continue;
+              const pnl=this.ledger.summary(0,{venue:q.venue}),gap=a.total-(this.initial.get(q.venue)??a.total)-pnl.spread_pnl-pnl.inventory_pnl-pnl.fees_pnl;
+              if(gap!==0n){
+                q.needsReconciliation=true;
+                if(q.equityGapMicros!==String(gap)){q.equityGapMicros=String(gap);this.ledger.recordAudit('quarantine-equity:'+key+':'+this.now(),'market_quarantine_equity_gap',this.now(),{...q});this.report('market_quarantine_equity_gap '+JSON.stringify(q));}
+                this.quarantineEquityLoss.set(q.venue,gap<0n?-gap:0n);continue;
+              }
             }
           }
           if(q.needsReconciliation){

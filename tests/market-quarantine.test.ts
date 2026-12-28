@@ -80,3 +80,15 @@ test('market-local stale order 404 quarantines without releasing an unverified r
   h.transport.inspect=async()=>{throw new HttpError(401,'GET','/orders');};
   assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();assert(h.m.halted);assert.match(h.m.reason!,/401/);
 });
+
+test('position recovery inside a window cannot clear a quarantine with an unexplained equity loss',async t=>{
+  const h=harness('kalshi');t.after(()=>h.ledger.close());h.position(100);
+  assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+  h.at(10000);h.position(0);h.equity(99000000n);
+  assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+  assert.equal(h.m.sessionPnlMicros,-1000000n);
+  assert(h.m.defenseCooldowns.marketQuarantines[0].needsReconciliation);assert(!h.m.isMarketQuotePaused({contract:h.other}));
+  h.equity(100000000n);assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+  assert.equal(h.m.sessionPnlMicros,0n);assert(!h.m.defenseCooldowns.marketQuarantines[0].needsReconciliation);
+  assert(h.m.isMarketQuotePaused({contract:h.old}));
+});
