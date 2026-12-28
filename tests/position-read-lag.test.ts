@@ -185,15 +185,25 @@ for(const venue of ['kalshi','polymarket-us'] as const){
     await h.m.quote([quote(venue,{clientId:'resumed',contract:h.c,side:'ASK',price:price(6200),qty:qty(100)})],()=>true);
     assert(h.m.registry.get('resumed'));
   });
-  test(venue+' persistent position mismatch still hard-halts after exactly two forced retries',async t=>{
+  test(venue+' persistent position mismatch quarantines only the affected market after exactly two forced retries',async t=>{
     const h=harness(venue);t.after(()=>h.l.close());h.positions([h.position(100)]);h.at(9020);
     let pulls=0,accountReads=0;
     h.transport.accounts=async()=>{accountReads++;return h.accounts();};
     // Even a matching targeted read cannot override the full position snapshot.
     h.transport.positionRecoveryEvidence=async()=>{pulls++;assert(!h.m.halted);return {venueQty:qty(0),recentFillCount:1};};
-    assert.equal(await h.m.reconcile(),false);await h.m.waitEmergency();
-    assert.equal(pulls,2);assert.equal(accountReads,3);assert(h.m.halted);assert.equal(h.emergencies(),1);
-    assert.match(h.m.reason!,/position discrepancy .*ledger=0, venue=100/);
+    assert.equal(await h.m.reconcile(),true);
+    assert.equal(pulls,2);assert.equal(accountReads,4);assert(!h.m.halted);assert.equal(h.emergencies(),0);
+    assert.match(h.m.defenseCooldowns.marketQuarantines[0].reason,/position discrepancy .*ledger=0, venue=100/);
+    assert.equal(h.m.defenseCooldowns.marketQuarantines[0].needsReconciliation,true);
+    assert(h.m.isMarketQuotePaused({contract:h.c}));
+    assert(!h.m.isMarketQuotePaused({contract:contract(venue==='kalshi'?'polymarket-us':'kalshi')}));
+    assert(h.logs.some(s=>s.startsWith('market_quarantined ')));
+    h.positions([]);assert.equal(await h.m.reconcile(),true);assert(!h.m.halted);
+    assert(h.m.isMarketQuotePaused({contract:h.c}),'do not resume the poisoned window even if positions catch up');
+    const next=contract(venue,{marketId:'next',id:'next',windowStartMs:900000,windowEndMs:1800000});
+    h.m.track([next]);h.at(900001);
+    assert.equal(await h.m.reconcile(async()=>true,900000),true);assert(!h.m.halted);
+    assert(!h.m.isMarketQuotePaused({contract:next}));assert(h.logs.some(s=>s.startsWith('market_quarantine_released ')));
     assert.equal(h.logs.filter(s=>s.startsWith('position_discrepancy_retry ')).length,2);
     assert(!h.logs.some(s=>s.startsWith('position_discrepancy_reconciled ')));
     assert.equal(h.m.venueNet.get(h.key)??0,0);

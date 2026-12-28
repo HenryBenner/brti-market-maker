@@ -288,7 +288,7 @@ export async function runStreaming(live:boolean){
       m.checkSessionLoss();
       // Paper-only: strict integrity is checked every quote tick; edge observations use the previous 5s cadence.
       paperBreaker?.evaluate(now,m.contracts,reason=>m.halt(reason));
-      const state=runtimeState(now),ready=plan.ready&&plan.eligible.length>0&&runtimeQuoteBlocks(state).length===0;latestReady=ready;desired=ready?plan.wanted.filter(q=>transport.readyForQuote?.(q)!==false&&!guard.blockedSide(q.side,now)&&m.capital.paperBankroll(q.contract.venue)!==0n):[];if(ready)everReady=true;
+      const state=runtimeState(now),ready=plan.ready&&plan.eligible.length>0&&runtimeQuoteBlocks(state).length===0;latestReady=ready;desired=ready?plan.wanted.filter(q=>!m.isMarketQuotePaused(q)&&transport.readyForQuote?.(q)!==false&&!guard.blockedSide(q.side,now)&&m.capital.paperBankroll(q.contract.venue)!==0n):[];if(ready)everReady=true;
       // Separate watchdog cancellation runs even when a REST submission is still outstanding.
       if(!ready){
         // Preserve the watchdog cancellation on every unsafe tick without repeating a misleading message.
