@@ -11,6 +11,7 @@ import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isN
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 import {KalshiCreateSkipped,type CreateSkipReason} from '../venues/kalshi/create-guard.js';
+import {PolyCreateSkipped} from '../venues/polymarket-us/create-guard.js';
 import {expiryPauseEnabled,gammaPaused,type GammaPolicy,type StrategySettings} from '../config/strategy.js';
 import {QuoteMotion,inventoryRoom,capQuote} from '../risk/quote-controls.js';
 import {actionClock,actionTrigger,withActionTrigger,withCreateQueueWait,type ActionTrigger} from '../core/action-latency.js';
@@ -375,12 +376,12 @@ export class LiveManager{
       else{
         const q=quotes[0];
         try{result={accepted:new Map([[q.clientId,await this.transport.place(q)]]),rejected:new Map()};}
-        catch(e){if(venue==='kalshi'&&e instanceof KalshiCreateSkipped)result={accepted:new Map(),rejected:new Map(),unsent:e.unsent};else if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
+        catch(e){if(venue==='kalshi'&&e instanceof KalshiCreateSkipped)result={accepted:new Map(),rejected:new Map(),unsent:e.unsent};else if(venue==='polymarket-us'&&e instanceof PolyCreateSkipped&&e.orderCount===1)result={accepted:new Map(),rejected:new Map(),unsent:new Map([[q.clientId,'skipped_stale_dispatch']])};else if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
       }
       const {accepted:ids,rejected,unsent=new Map<string,CreateSkipReason>(),failure}=result;
       const clients=new Set(quotes.map(q=>q.clientId));
       if(new Set(ids.values()).size!==ids.size||[...ids].some(([id,exchange])=>!clients.has(id)||!exchange||rejected.has(id))||[...rejected].some(([id,e])=>!clients.has(id)||!(venue==='kalshi'?isKalshiPostOnlyCross(e,quotes.length>1):isPolyDefiniteDelayCreate(e,quotes.length>1))))throw new Error('ambiguous batch placement');
-      if([...unsent].some(([id,reason])=>venue!=='kalshi'||!clients.has(id)||ids.has(id)||rejected.has(id)||!['skipped_cross_prevented','skipped_stale_book','skipped_400_cooldown','skipped_stale_dispatch'].includes(reason)))throw new Error('invalid locally unsent create result');
+      if([...unsent].some(([id,reason])=>venue==='polymarket-us'&&reason!=='skipped_stale_dispatch'||!clients.has(id)||ids.has(id)||rejected.has(id)||!['skipped_cross_prevented','skipped_stale_book','skipped_400_cooldown','skipped_stale_dispatch'].includes(reason)))throw new Error('invalid locally unsent create result');
       if(!failure&&ids.size+rejected.size+unsent.size!==quotes.length)throw new Error('missing accepted order ID or definite rejection');
       for(const q of quotes){const id=ids.get(q.clientId);if(id)this.registry.acknowledge(q.clientId,id,this.now());}
       for(const q of quotes){const id=ids.get(q.clientId);if(!id)continue;const k=this.key(venue,id),fills=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);for(const f of fills)this.onFill(f);

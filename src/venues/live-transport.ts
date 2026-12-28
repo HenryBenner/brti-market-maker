@@ -8,6 +8,7 @@ import {KalshiExecutor,isKalshiPostOnlyCross} from './kalshi/executor.js';
 import {KalshiCreateSkipped,type CreateSkipReason} from './kalshi/create-guard.js';
 import type {KalshiClient} from './kalshi/client.js';
 import {PolyExecutor} from './polymarket-us/executor.js';
+import {PolyCreateSkipped} from './polymarket-us/create-guard.js';
 import type {PolyClient} from './polymarket-us/client.js';
 import {kalshiAccount,polyAccount,orderStatus,kalshiRecentOrders,kalshiOpenOrders,polyOpenOrders,polyRecentTradeCount,positionRecoveryEvidence,type OrderObservation} from './account.js';
 import type {MarketScope} from './market-scope.js';
@@ -126,7 +127,12 @@ export async function createLiveTransport(k:KalshiClient,p:PolyClient,polyReady:
         }
         return result;
       }
-      const ids=array(object(await pe.create(quotes)).createdOrderIds);if(ids.length!==quotes.length)throw new Error('ambiguous PolyUS batch response');return {accepted:new Map(quotes.map((q,i)=>[q.clientId,string(ids[i])])),rejected:new Map()};
+      try{
+        const ids=array(object(await pe.create(quotes)).createdOrderIds);if(ids.length!==quotes.length)throw new Error('ambiguous PolyUS batch response');return {accepted:new Map(quotes.map((q,i)=>[q.clientId,string(ids[i])])),rejected:new Map()};
+      }catch(error){
+        if(error instanceof PolyCreateSkipped&&error.orderCount===quotes.length)return {accepted:new Map(),rejected:new Map(),unsent:new Map(quotes.map(q=>[q.clientId,'skipped_stale_dispatch' as const]))};
+        throw error;
+      }
     },
     cancelBatch:(venue,orders)=>cancelEntries(venue,orders.map(o=>({orderId:o.venueOrderId!,marketId:o.contract.marketId})),halted?'emergency':true),
     decrease:(order,remaining)=>{requireScope(order.contract.venue,order.contract.marketId);return routing.decrease(order,remaining);},

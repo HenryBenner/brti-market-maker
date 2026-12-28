@@ -20,7 +20,7 @@ export interface RestActionLatency{
   venue:'kalshi'|'polymarket-us';action:string;method:string;path:string;source:string;
   t_ws_recv:number|null;t_send:number;t_ack:number|null;internal_lag_ms:number|null;network_lag_ms:number|null;
   http_status:number|null;batch_size:number;orders:OrderActionRef[];err:string;
-  /** Optional Kalshi create breakdown. compute_ms includes waiting for the quote tick. */
+  /** Optional create breakdown. compute_ms includes waiting for the quote tick. */
   t_enqueue?:number;compute_ms?:number;throttle_ms?:number;queue_ms?:number;tick_wait_ms?:number;plan_compute_ms?:number;
 }
 export interface CreateActionTiming{t_enqueue:number;queue_ms:number;throttle_ms:number;}
@@ -42,7 +42,7 @@ export function restAction(path:string,method:string){
 }
 export function actionLatency(venue:RestActionLatency['venue'],action:string,path:string,method:string,body:unknown,trigger:ActionTrigger|undefined,send:number,ack:number|null,status:number|null,err='',timing?:CreateActionTiming):RestActionLatency{
   const orders=action.startsWith('group_')?[]:trigger?.orders??orderItems(body,path),received=trigger?.t_ws_recv??null;
-  const breakdown=venue==='kalshi'&&action==='create'&&timing?{
+  const breakdown=action==='create'&&timing?{
     ...timing,...(received!==null&&Number.isFinite(received)&&timing.t_enqueue>=received?{compute_ms:timing.t_enqueue-received}:{}),
     ...(trigger?.t_quote_tick_start!==undefined&&received!==null&&trigger.t_quote_tick_start>=received&&timing.t_enqueue>=trigger.t_quote_tick_start?{tick_wait_ms:trigger.t_quote_tick_start-received,plan_compute_ms:timing.t_enqueue-trigger.t_quote_tick_start}:{})
   }:{};
