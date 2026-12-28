@@ -533,7 +533,7 @@ export class LiveManager{
           if(e.lastFillAgeMs!==null&&e.lastFillAgeMs<0||!this.marketQuarantine(e.venue,e.market,e.message,e.ledgerNetYes,e.venueNetYes))throw e;
           // Re-run the full snapshot now, processing the healthy markets rather
           // than letting a single quarantined position abort the whole pass.
-        }}
+        }
       }
     }catch(e){
       const detail=errorDetails(e);
