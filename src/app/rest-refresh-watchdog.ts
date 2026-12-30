@@ -25,12 +25,13 @@ export class RestRefreshWatchdog{
       if(ageMs<limit)continue;
       // During a confirmed maintenance pause, quoting is blocked and scheduled
       // retries continue. Give post-pause reads a bounded fresh interval.
-      // Private rotation already has its own independent 60s recovery deadline.
+      // While venue WS recovery is pending, both gates stay closed and bounded
+      // REST requests retry. Routine server rotations do not have a deadline.
       // A completed but incomplete reconciliation (e.g. the existing settlement
       // grace) must keep retrying every 5s with quotes blocked. Do not turn that
       // bounded OMS deferral into a false watchdog halt. No completion for 15s
       // is a stalled sync, not a normal deferral.
-      const deferred=state.maintenance||now-Math.max(last,this.lastMaintenanceMs??last)<limit||kind==='account'&&(state.privateRecovery||now-this.lastAccountAttemptFinishedMs<ACCOUNT_SYNC_STALE_MS);
+      const deferred=state.maintenance||state.privateRecovery||now-Math.max(last,this.lastMaintenanceMs??last)<limit||kind==='account'&&now-this.lastAccountAttemptFinishedMs<ACCOUNT_SYNC_STALE_MS;
       if(!this.warned.has(kind)){
         this.warned.add(kind);
         this.warn('REST refresh watchdog: stale '+kind,{kind,ageMs,thresholdMs:limit,inFlight,lastSuccessfulDiscoveryMs:this.lastSuccessfulDiscoveryMs,lastSuccessfulAccountSyncMs:this.lastSuccessfulAccountSyncMs,action:deferred?'quoting paused; scheduled refresh/reconciliation retries':'controlled halt and managed cancellation'});

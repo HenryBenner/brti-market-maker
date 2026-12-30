@@ -1,6 +1,7 @@
 import {complement,notional,price,qty,type PriceInt,type QtyInt} from '../core/fixed-point.js';
 import {assertNonCrossing,type BookSnapshot,type CanonicalContract,type FillEvent,type OrderState,type Quote,type Side,type Venue} from '../core/types.js';
 import {DEFAULT_MIN_MARKOUT_FILLS,type Ledger,type PricingTelemetry,type ScopeSnapshot} from '../accounting/ledger.js';
+import {ALL_VENUES,exactVenueSnapshot} from '../config/live-venues.js';
 import {liveRiskConfig,type LiveRiskConfig} from '../config/live-risk.js';
 import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
@@ -24,6 +25,7 @@ export interface BatchPlacementResult {
 }
 export interface LiveTransport {
   marketScope?:MarketScope;
+  enabledVenues?:readonly Venue[];
   /** Live execution cap is independent of the optional quote-motion controller. */
   maxNetPosition?:QtyInt;
   /** Set only by the exchange-free paper transport. */
@@ -84,6 +86,8 @@ export class LiveManager{
   private readonly fair=new Map<string,{value:PriceInt;atMs:number;pricing?:PricingTelemetry}>();private readonly books=new Map<string,BookSnapshot>();
   paperPolyQuoteCancelLeadMs?:number;
   maintenancePending:()=>boolean=()=>false;
+  /** Only tagged transient reads may retry while WS recovery blocks placement. */
+  wsRecoveryPending:()=>boolean=()=>false;
   private readonly bufferedFills=new Map<string,FillEvent[]>();private readonly ahead=new Map<string,{obs:OrderObservation;since:number}>();
   private readonly unknownObs=new Map<string,OrderObservation>();private readonly placing=new Set<Venue>();private readonly cancelling=new Map<string,Promise<unknown>>();
   private readonly cancelSent=new Map<string,number>();private readonly reducing=new Map<string,{target:QtyInt;since:number}>();
@@ -102,7 +106,7 @@ export class LiveManager{
   private get quoteBlocked(){return this.halted||this.cooldownUntil!==undefined;}
   get submitting(){return this.busy||this.placing.size>0;}
   get contracts(){return [...this.known.values()];}
-  private inScope(venue:Venue,market:string){return !this.transport.marketScope||this.transport.marketScope(venue,market);}
+  private inScope(venue:Venue,market:string){return (this.transport.enabledVenues??ALL_VENUES).includes(venue)&&(!this.transport.marketScope||this.transport.marketScope(venue,market));}
   noteUnrelatedActivity(venue:Venue){
     if(!this.transport.marketScope||this.sharedVenues.has(venue))return;
     this.sharedVenues.add(venue);
@@ -212,7 +216,7 @@ export class LiveManager{
   setFair(venue:Venue,market:string,v:PriceInt,now:number,pricing?:PricingTelemetry){const k=marketKey(venue,market);this.fair.set(k,{value:v,atMs:now,pricing});this.ledger.mark(venue,market,v,now,'live-mark:'+k+':'+now);this.ledger.markout(venue,market,v,now);}
   bootstrap(accounts:AccountSnapshot[]){
     accounts=this.scopeSnapshot(accounts);
-    if(this.armed||accounts.length!==2||new Set(accounts.map(x=>x.venue)).size!==2||accounts.some(a=>a.orders.length||a.positions.some(p=>p.netYes!==0))||this.ledger.positions().some(p=>p.net!==0))throw new Error('live startup requires flat dedicated venue accounts and no open orders');
+    if(this.armed||!exactVenueSnapshot(this.transport.enabledVenues??ALL_VENUES,accounts)||accounts.some(a=>a.orders.length||a.positions.some(p=>p.netYes!==0))||this.ledger.positions().some(p=>p.net!==0))throw new Error('live startup requires flat dedicated venue accounts and no open orders');
     for(const a of accounts){this.capital.updateBalance(a.venue,a.total,a.free);this.initial.set(a.venue,a.total);}this.sessionPnlBaseline=this.ledger.netPnl();this.armed=true;
   }
   private now(){return this.clock();}
@@ -271,7 +275,7 @@ export class LiveManager{
     }
     throw new PositionDiscrepancyError((missing?'account position missing ':'position discrepancy ')+key,venue,market,ledgerNetYes,venueNetYes,lastFillAgeMs);
   }
-  private deferMaintenanceRead(e:unknown){return this.maintenancePending()&&transientReadError(e);}
+  private deferMaintenanceRead(e:unknown){return (this.maintenancePending()||this.wsRecoveryPending())&&transientReadError(e);}
   onFill(f:FillEvent){
     if(f.localRecvTsMs===undefined&&this.risk)f={...f,venueFillTsMs:f.venueFillTsMs??f.atMs,localRecvTsMs:this.now()};
     const seen=this.key(f.venue,f.fillId);if(this.seen.has(seen))return;
@@ -595,6 +599,7 @@ export class LiveManager{
         isolate(key);
       }
       const before=this.registry.all.reduce((n,o)=>n+o.filled,0),accounts=this.scopeSnapshot(await this.transport.accounts()),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
+      if(!exactVenueSnapshot(this.transport.enabledVenues??ALL_VENUES,accounts))throw new Error('incomplete account reconciliation snapshot');
       let positionsVerified=true,positionDeferred=false;
       const settlements=new Map<string,{contract:CanonicalContract;yes:boolean}>();
       for(const a of accounts){
@@ -626,7 +631,6 @@ export class LiveManager{
           if(this.deferPositionRead(a.venue,key.slice(a.venue.length+1),net,0,a.orders,true))isolate(key);else{positionDeferred=true;positionsVerified=false;}
         }
       }
-      if(accounts.length!==2||new Set(accounts.map(a=>a.venue)).size!==2)throw new Error('incomplete account reconciliation snapshot');
       if(before!==this.registry.all.reduce((n,o)=>n+o.filled,0))return false;
       const installSnapshot=!positionDeferred&&(!this.positionRecovery.size&&!this.quarantines.size||positionsVerified);
       const initiallyHeld=new Set([...this.quarantines.values()].filter(q=>q.needsReconciliation).map(q=>q.venue));

@@ -1,5 +1,5 @@
 import { qty,parseQty } from "../core/fixed-point.js";
-import type { ContractKind } from "../core/types.js";
+import type { ContractKind,Venue } from "../core/types.js";
 import type { PaperSettings } from './paper.js';
 import {strategySettings,type StrategySettings} from './strategy.js';
 export interface MarketProfile {
@@ -7,6 +7,8 @@ export interface MarketProfile {
   kalshiSeries: readonly string[]; capitalCapMicros: bigint; clipMin: ReturnType<typeof qty>; clipMax: ReturnType<typeof qty>;
   gammaPauseSeconds: number; cutoffSeconds: number; maxFeedAgeMs: number; quantileDf: number;
   quoteCancelLeadMs?:number; polyQuoteCancelLeadMs?:number; gammaProtectWings?:boolean;
+  /** Set only in live runtime; default discovery and strategy require both venues. */
+  enabledVenues?:readonly Venue[];
   liveClipBounds?:boolean;
   liveMinClipExplicit?:boolean;strategy?:StrategySettings;
   inventoryGamma: number; kVolInt?: Partial<Record<"kalshi"|"polymarket-us",number>>; toxBufferInt?: Partial<Record<"kalshi"|"polymarket-us",number>>; offloadHorizonSeconds: number; minHalfSpreadInt: number;

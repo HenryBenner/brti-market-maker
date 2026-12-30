@@ -55,10 +55,11 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
 export class CrossVenueMM implements IQuotingStrategy{
   readonly name="cross-venue-mm";
   quote(ctx:QuoteContext):Quote[]{
-    const eligible=ctx.contracts.filter(c=>c.kind==="UP_DOWN");
+    const venues=ctx.profile.enabledVenues??['kalshi','polymarket-us'];
+    const eligible=ctx.contracts.filter(c=>c.kind==="UP_DOWN"&&venues.includes(c.venue));
     const pairs=new Map<string,Set<string>>();
     for(const c of eligible){const v=pairs.get(c.id)??new Set();v.add(c.venue);pairs.set(c.id,v);}
-    const candidates=eligible.filter(c=>pairs.get(c.id)?.size===2).flatMap(c=>quoteContract(c,ctx)),result:Quote[]=[];
+    const candidates=eligible.filter(c=>pairs.get(c.id)?.size===venues.length).flatMap(c=>quoteContract(c,ctx)),result:Quote[]=[];
     for(const q of candidates){
       const settings=ctx.profile.strategy;
       const limited=settings?capQuote(q,inventoryRoom(q,ctx.netYes,ctx.venueYes,result.map(x=>({...x,remaining:x.qty})),settings.maxNetPosition),ctx.profile.liveMinClipExplicit?ctx.profile.clipMin:q.contract.minimumQty):q;

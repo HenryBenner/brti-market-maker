@@ -96,11 +96,12 @@ test('watchdog preserves ongoing bounded reconciliation deferrals and maintenanc
   const shutdown=new RestRefreshWatchdog(0,0,()=>assert.fail('should not warn during shutdown'),()=>assert.fail('should not halt during shutdown'));
   shutdown.poll(100000,{...state,stopping:true});
 });
-test('watchdog does not cut short the independent private recovery budget',()=>{
+test('watchdog does not halt stale account or discovery during transient venue recovery',()=>{
   const halts:string[]=[],w=new RestRefreshWatchdog(0,0,()=>{},r=>halts.push(r));
   w.poll(20000,{...state,privateRecovery:true});assert.equal(halts.length,0);
-  w.accountSucceeded(21000);assert.equal(w.lastSuccessfulAccountSyncMs,21000);
-  w.poll(21000,state);assert.equal(halts.length,0);
+  w.poll(120000,{...state,privateRecovery:true});assert.equal(halts.length,0);
+  w.accountSucceeded(121000);w.discoverySucceeded(121000);assert.equal(w.lastSuccessfulAccountSyncMs,121000);
+  w.poll(121000,state);assert.equal(halts.length,0);
 });
 
 for(const side of ['BID','ASK'] as const)test(side+' inventory reserves outstanding size across both venues during concurrent placement and cancel',async t=>{

@@ -46,7 +46,7 @@ function harness(venue:Venue='polymarket-us',maxAttempts=5){
   let kalshiSocket:FakeSocket|undefined,subscriptions=new KalshiPrivateSubscriptions(),kalshiGen=0;
   const kalshi={get ready(){return subscriptions.ready&&kalshiSocket?.readyState===WebSocket.OPEN;},connect(){const gen=++kalshiGen;subscriptions=new KalshiPrivateSubscriptions();openKalshiStream('wss://test.invalid/trade-api/ws/v2',new KalshiAuth('test',Buffer.alloc(32).toString('base64')),[],f=>{if(gen!==kalshiGen)return;subscriptions.observe(f);const fill=parseKalshiFill(f);if(fill)m.onFill(fill);if(f.type==='user_order')m.onOrder(kalshiOrder(f.msg));},(reason,detail)=>{if(gen!==kalshiGen)return;liveReconciled=false;recovery.disconnected(reason,detail);},()=>{},()=>{kalshiSocket=new FakeSocket();sockets.push(kalshiSocket);return kalshiSocket as unknown as WebSocket;});},close(){kalshiGen++;kalshiSocket?.close();}};
   const stream=venue==='kalshi'?kalshi:poly;
-  const recovery=new VenueWsRecovery(venue,{connect:()=>{stream.connect();},close:()=>stream.close(),subscribed:()=>stream.ready,stopped:()=>stopped||m.halted,pause:()=>{paused++;void m.cancelAll('rotation');},halt:r=>m.halt(r),report:s=>logs.push(s)},{...wsReconnectSettings(venue,{}),maxAttempts},()=>now);
+  const recovery=new VenueWsRecovery(venue,{connect:()=>{stream.connect();},close:()=>stream.close(),subscribed:()=>stream.ready,stopped:()=>stopped||m.halted,pause:()=>{paused++;void m.cancelAll('rotation');},halt:r=>m.halt(r),report:s=>logs.push(s)},{...wsReconnectSettings(venue,{}),maxAttempts,baseMs:500,maxMs:10000},()=>now);
   const ready=()=>runtimeQuoteBlocks({...good,managerHalted:m.halted,haltReason:m.reason,privateReady:stream.ready&&liveReconciled&&!recovery.pending,polyPrivateRecovery:venue==='polymarket-us'&&recovery.pending,kalshiPrivateRecovery:venue==='kalshi'&&recovery.pending}).length===0;
   const bootstrap=async()=>{const ws=sockets.at(-1)!;ws.open();if(venue==='kalshi'){for(const channel of KALSHI_PRIVATE_CHANNELS)ws.frame({type:'subscribed',msg:{channel}});}else ws.frame({requestId:'ORDER_SNAPSHOT',orderSubscriptionSnapshot:{eof:true}});await setImmediate();return ws;};
   const advance=(ms:number)=>{now+=ms;recovery.poll();};
@@ -77,19 +77,20 @@ test('reason-only max connection age starts recovery, code-only 1001 also starts
   h.advance(500);const ws=await h.bootstrap();assert.equal(await h.reconcile(),true);assert(h.ready());
   ws.close(1001);assert(h.recovery.pending);assert(!h.m.halted);assert.equal(h.recovery.diagnostics.attempts,1,'an unstable recovered connection retains its attempt budget');assert.equal(h.counts().paused,2);
 });
-test('bounded reconnect retries increase backoff and eventually hard halt',async t=>{
+test('reconnect retries past legacy five-attempt budget and caps exponential backoff',async t=>{
   const h=harness();t.after(()=>{h.stop();h.l.close();});(await h.bootstrap()).close(1001);
-  for(const backoff of [500,1000,2000,4000,8000]){
+  for(const backoff of [500,1000,2000,4000,8000,10000,10000,10000,10000,10000]){
     const n=h.sockets.length;h.advance(backoff-1);assert.equal(h.sockets.length,n);h.advance(1);assert.equal(h.sockets.length,n+1);
     h.sockets.at(-1)!.error('socket connection reset');
   }
-  await h.m.waitEmergency();assert(h.m.halted);assert.match(h.m.reason!,/reconnect exhausted/);assert(!h.ready());assert.equal(h.counts().emergencies,1);h.advance(60000);assert.equal(h.sockets.length,6);
+  assert(!h.m.halted);assert(!h.ready());assert.equal(h.counts().emergencies,0);assert(h.recovery.pending);assert.equal(h.recovery.diagnostics.maxAttempts,null);
+  h.advance(10000);await h.bootstrap();assert(!h.ready());assert.equal(await h.reconcile(false),true);assert(!h.ready());assert(h.discover());assert.equal(await h.reconcile(false),true);assert(h.ready());
 });
-test('silent reconnect attempts time out and total clean-reconciliation deadline cannot be extended',async t=>{
+test('silent reconnect attempts time out but recovery may wait beyond sixty seconds for clean reconciliation',async t=>{
   const h=harness();t.after(()=>{h.stop();h.l.close();});(await h.bootstrap()).close(1001);
   h.advance(500);const stalled=h.sockets.at(-1)!;h.advance(10000);assert.equal(stalled.readyState,WebSocket.CLOSED);assert(!h.m.halted);
   h.advance(1000);await h.bootstrap();assert(h.stream.ready);assert(!h.ready());h.advance(48500);
-  await h.m.waitEmergency();assert(h.m.halted);assert.match(h.m.reason!,/reconnect exhausted/);assert(!h.ready());
+  assert(!h.m.halted);assert(!h.ready());h.advance(60000);assert(h.recovery.pending);assert.equal(await h.reconcile(),true);assert(h.ready());
 });
 test('fatal REST 401 on reconnect halts immediately, without further retry',async t=>{
   const h=harness();t.after(()=>{h.stop();h.l.close();});(await h.bootstrap()).close(1001);
@@ -138,14 +139,14 @@ for(const venue of ['kalshi','polymarket-us'] as const){
     assert.equal(h.recovery.diagnostics.attempts,1);h.advance(9999);assert.equal(h.recovery.diagnostics.attempts,1);h.advance(1);assert.equal(h.recovery.diagnostics.attempts,0);
     assert.equal(h.open.get('manual')!.status,'RESTING');assert.equal(h.counts().emergencies,0);
   });
-  test(venue+' 1006 exhausts a two-attempt budget',async t=>{
+  test(venue+' 1006 survives legacy two-attempt budget',async t=>{
     const h=harness(venue,2);t.after(()=>{h.stop();h.l.close();});(await h.bootstrap()).close(1006);
     h.advance(500);h.sockets.at(-1)!.close(1006);h.advance(1000);h.sockets.at(-1)!.close(1006);
-    await h.m.waitEmergency();assert(h.m.halted);assert.match(h.m.reason!,/stream closed \(code 1006\) - reconnect exhausted/);assert(!h.ready());h.advance(60000);assert.equal(h.sockets.length,3);
+    assert(!h.m.halted);assert(!h.ready());h.advance(2000);await h.bootstrap();assert.equal(await h.reconcile(),true);assert(h.ready());assert.equal(h.sockets.length,4);
   });
-  test(venue+' zero retry budget halts immediately',async t=>{
+  test(venue+' legacy zero retry budget cannot halt transient 1006',async t=>{
     const h=harness(venue,0);t.after(()=>{h.stop();h.l.close();});(await h.bootstrap()).close(1006);
-    await h.m.waitEmergency();assert(h.m.halted);assert(!h.ready());assert(!h.recovery.pending);h.advance(60000);assert.equal(h.sockets.length,1);
+    assert(!h.m.halted);assert(!h.ready());assert(h.recovery.pending);h.advance(500);await h.bootstrap();assert.equal(await h.reconcile(),true);assert(h.ready());
   });
   test(venue+' cannot resume when REST reconciliation fails',async t=>{
     const h=harness(venue);t.after(()=>{h.stop();h.l.close();});(await h.bootstrap()).close(1006);h.advance(500);await h.bootstrap();assert(h.discover());
@@ -153,7 +154,7 @@ for(const venue of ['kalshi','polymarket-us'] as const){
   });
 }
 test('global reconnect defaults, venue overrides and zero attempts are validated',()=>{
-  assert.deepEqual(wsReconnectSettings('kalshi',{}),{maxAttempts:5,baseMs:500,maxMs:10000});
+  assert.deepEqual(wsReconnectSettings('kalshi',{}),{maxAttempts:5,baseMs:1000,maxMs:30000});
   const env={WS_RECONNECT_MAX_ATTEMPTS:'3',WS_RECONNECT_BASE_MS:'250',WS_RECONNECT_MAX_MS:'2000',KALSHI_WS_RECONNECT_MAX_ATTEMPTS:'0',POLYUS_WS_RECONNECT_BASE_MS:'750'};
   assert.deepEqual(wsReconnectSettings('kalshi',env),{maxAttempts:0,baseMs:250,maxMs:2000});
   assert.deepEqual(wsReconnectSettings('polymarket-us',env),{maxAttempts:3,baseMs:750,maxMs:2000});
@@ -174,7 +175,7 @@ test('shared close classifier distinguishes transient and fatal closes on both v
 });
 test('one venue recovery coalesces sibling socket failures and invalidates old discovery tickets',()=>{
   let now=0,connected=false,attempts=0,pauses=0,halted=false;
-  const r=new VenueWsRecovery('kalshi',{connect:()=>{attempts++;connected=true;},close:()=>{connected=false;},subscribed:()=>connected,stopped:()=>halted,pause:()=>{pauses++;},halt:()=>{halted=true;},report:()=>{}},wsReconnectSettings('kalshi',{}),()=>now);
+  const r=new VenueWsRecovery('kalshi',{connect:()=>{attempts++;connected=true;},close:()=>{connected=false;},subscribed:()=>connected,stopped:()=>halted,pause:()=>{pauses++;},halt:()=>{halted=true;},report:()=>{}},{...wsReconnectSettings('kalshi',{}),baseMs:500,maxMs:10000},()=>now);
   r.disconnected('private EOF',{kind:'transport',closeCode:1006});r.disconnected('market EOF',{kind:'transport',closeCode:1006});now=500;r.poll();assert.equal(attempts,1);assert.equal(pauses,1);
   const old=r.discoveryTicket();connected=false;r.disconnected('market EOF',{kind:'transport',closeCode:1006});assert(!r.discoverySucceeded(old));now=1500;r.poll();assert(!r.discoverySucceeded(old));assert(r.discoverySucceeded(r.discoveryTicket()));assert(r.confirm(r.reconciliationTicket(),true));
 });

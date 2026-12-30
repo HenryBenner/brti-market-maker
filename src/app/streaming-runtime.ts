@@ -1,6 +1,7 @@
 import {readFileSync,mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {getProfile} from '../config/profiles.js';
+import {ALL_VENUES,liveVenues,enabledPrivateSubscribed} from '../config/live-venues.js';
 import {expiryPauseEnabled,postMoveEnabled,quoteTtlMs} from '../config/strategy.js';
 import {spotMicroprice} from '../risk/quote-controls.js';
 import {paperSettings} from '../config/paper.js';
@@ -21,7 +22,7 @@ import {PolyPrivateStream,parsePolyFill,parsePolyOrderUpdate,parsePositionSnapsh
 import {kalshiAccount,polyAccount,kalshiOrder,settlement} from '../venues/account.js';
 import {btc15mScope,checkLiveStartup,scopedAccounts} from '../venues/market-scope.js';
 import {privateId} from '../venues/private-schema.js';
-import {createLiveTransport} from '../venues/live-transport.js';
+import {createLiveTransport,readEnabledAccounts} from '../venues/live-transport.js';
 import {loadKalshiFees,kalshiFee} from '../venues/kalshi/fees.js';
 import {nativeSocket,object,errorDetails,transientReadError,VenueReadError,sleepMs} from '../venues/common.js';
 import {KalshiMaintenance} from '../venues/kalshi/maintenance.js';
@@ -36,7 +37,7 @@ import {kalshiTrade} from './orchestrator.js';
 import {polyMaintenance} from '../venues/polymarket-us/executor.js';
 import {MarketSequenceRecovery} from './market-sequence-recovery.js';
 import {RestRefreshWatchdog} from './rest-refresh-watchdog.js';
-import {VenueWsRecovery,wsReconnectSettings} from './poly-private-recovery.js';
+import {VenueWsRecovery,wsReconnectSettings,dispatchVenueDisconnect} from './poly-private-recovery.js';
 import type {WsDisconnect} from '../venues/ws-disconnect.js';
 import {scheduleSocketWarmup} from './socket-warmup.js';
 import {actionClock,actionTrigger,withActionTrigger,type ActionTrigger,type RestActionLatency} from '../core/action-latency.js';
@@ -58,10 +59,10 @@ export class PaperSettlementRetry{
     this.failures.delete(key);if(yes!==undefined)apply(yes);return true;
   }
 }
-function clients(live=false){
-  const kAuth=KalshiAuth.fromEnv(),env=process.env.KALSHI_ENV==='production'?KALSHI_PROD:KALSHI_DEMO;
-  const brtiAuth=process.env.BRTI_KEY_ID?new KalshiAuth(process.env.BRTI_KEY_ID,process.env.BRTI_PRIVATE_KEY_FILE?readFileSync(process.env.BRTI_PRIVATE_KEY_FILE,'utf8'):process.env.BRTI_PRIVATE_KEY_PEM||process.env.BRTI_ED25519_SEED||''):kAuth;
-  return {k:new KalshiClient(kAuth,env,fetch,live),p:new PolyClient(process.env.POLYMARKET_KEY_ID??'',process.env.POLYMARKET_SECRET_KEY??'',fetch,live),brtiAuth,env};
+function clients(live=false,venues:readonly Venue[]=ALL_VENUES){
+  const kAuth=venues.includes('kalshi')?KalshiAuth.fromEnv():undefined,env=process.env.KALSHI_ENV==='production'?KALSHI_PROD:KALSHI_DEMO;
+  const brtiAuth=process.env.BRTI_KEY_ID?new KalshiAuth(process.env.BRTI_KEY_ID,process.env.BRTI_PRIVATE_KEY_FILE?readFileSync(process.env.BRTI_PRIVATE_KEY_FILE,'utf8'):process.env.BRTI_PRIVATE_KEY_PEM||process.env.BRTI_ED25519_SEED||''):kAuth??KalshiAuth.fromEnv();
+  return {k:kAuth?new KalshiClient(kAuth,env,fetch,live):undefined,p:venues.includes('polymarket-us')?new PolyClient(process.env.POLYMARKET_KEY_ID??'',process.env.POLYMARKET_SECRET_KEY??'',fetch,live):undefined,brtiAuth,env};
 }
 export function executionCap(env:NodeJS.ProcessEnv=process.env):bigint{
   if(env.LIVE_TRADING_ENABLED!=='I_ACCEPT_REAL_ORDER_RISK'||env.LIVE_DEDICATED_ACCOUNT!=='1')throw new Error('live requires explicit LIVE_TRADING_ENABLED and LIVE_DEDICATED_ACCOUNT opt-in');
@@ -82,7 +83,7 @@ export async function authoritativeShutdownOrders(transport:LiveTransport){
 }
 export async function doctor(){
   const {k,p}=clients(),profile=getProfile(process.env.PROFILE??'15m-canary');
-  const [ka,pa,sdk]=await Promise.all([kalshiAccount(k),polyAccount(p),p.positions()]);parsePositionSnapshot(sdk);
+  const [ka,pa,sdk]=await Promise.all([kalshiAccount(k!),polyAccount(p!),p!.positions()]);parsePositionSnapshot(sdk);
   let eligible:number|undefined;if(process.env.DISCOVERY_RULES)eligible=(await discoverMarkets(k,p,loadRules(process.env.DISCOVERY_RULES),profile)).length;
   console.log(stringify({mode:'read-only',kalshiAuthenticated:true,polyAuthenticated:true,polySdkBootstrap:true,orderWritesVerified:false,kalshiOpenOrders:ka.orders.length,polyOpenOrders:pa.orders.length,kalshiNonzeroPositions:ka.positions.filter(x=>x.netYes!==0).length,polyNonzeroPositions:pa.positions.filter(x=>x.netYes!==0).length,eligibleMarkets:eligible,ordersSubmitted:0}));
 }
@@ -94,26 +95,27 @@ export async function scan(){
   console.log(stringify({profile:profile.id,candidates}));
 }
 export async function runStreaming(live:boolean){
-  const mode=live?'live':'paper',settings=paperSettings(mode),profile=getProfile(process.env.PROFILE??'15m-canary',settings,live),cap=live?executionCap():profile.capitalCapMicros,breakerMode=paperBreakerMode(mode);
+  const venues=live?liveVenues():ALL_VENUES;
+  const mode=live?'live':'paper',settings=paperSettings(mode),profile={...getProfile(process.env.PROFILE??'15m-canary',settings,live),...(live?{enabledVenues:venues}:{})},cap=live?executionCap():profile.capitalCapMicros,breakerMode=paperBreakerMode(mode);
   const risk=live?liveRiskConfig(profile.timeframeSeconds):false;
   if(live&&process.env.LIVE_VENUE_SCHEMA_VERIFIED!=='1')throw new Error('live requires LIVE_VENUE_SCHEMA_VERIFIED=1 after authenticated test-environment order and cancel verification');
-  const rules=loadRules(process.env.DISCOVERY_RULES??'config/discovery.local.json'),{k,p,brtiAuth,env}=clients(live);
-  const maintenance=new KalshiMaintenance(k.request,(message,data)=>logThrottled(message,message,data,15000));
-  await maintenance.poll();
+  const rules=loadRules(process.env.DISCOVERY_RULES??'config/discovery.local.json'),{k,p,brtiAuth,env}=clients(live,venues);
+  const maintenance=k?new KalshiMaintenance(k.request,(message,data)=>logThrottled(message,message,data,15000)):undefined;
+  await maintenance?.poll();
   // Starting inside a confirmed exchange pause must not attempt account/group bootstrap.
-  while(maintenance.paused){await sleepMs(5000);await maintenance.poll();}
+  while(maintenance?.paused){await sleepMs(5000);await maintenance.poll();}
   const initial=await discoverMarkets(k,p,rules,profile),sources=aggressorSources(),planner=new QuotePlanner(profile,sources),asset=profile.assets?.[0]??'BTC';
   const initialDiscoveryMs=Date.now();
   if(!initial.length)log('No reviewed eligible contracts yet; discovery will retry');
   let manager:LiveManager|undefined;
   const path=join(process.env.DATA_DIR??'data',(live?'live-':'stream-paper-')+Date.now()+'.db');mkdirSync(process.env.DATA_DIR??'data',{recursive:true});const ledger=new Ledger(path,{onError:e=>{manager?.halt('ledger persistence failed: '+errorDetails(e).message);logThrottled('Ledger persistence failed','writer',errorDetails(e),5000);}});
   ledger.recordRunConfig(startupConfig(mode,profile,breakerMode,Date.now(),settings));
-  ledger.record('strategy-config','strategy_config',Date.now(),{strategy:profile.strategy,paper:settings});
-  if(live){k.configureCreateGuard(profile.maxFeedAgeMs);let seq=0;const observe=(event:RestActionLatency)=>ledger.recordAudit('rest-action:'+ ++seq,'rest_action_latency',Math.floor(event.t_ack??event.t_send),event);k.observeLatency(observe);p.observeLatency(observe);}
+  ledger.record('strategy-config','strategy_config',Date.now(),{strategy:profile.strategy,paper:settings,...(live?{enabledVenues:venues}:{})});
+  if(live){k?.configureCreateGuard(profile.maxFeedAgeMs);let seq=0;const observe=(event:RestActionLatency)=>ledger.recordAudit('rest-action:'+ ++seq,'rest_action_latency',Math.floor(event.t_ack??event.t_send),event);k?.observeLatency(observe);p?.observeLatency(observe);}
   if(risk)ledger.record('live-risk-config','live_risk_config',Date.now(),risk);
   const paperBreaker=live?undefined:new PaperBreaker(ledger,breakerMode);
   let contracts=initial,privateStream:PolyPrivateStream|undefined,kalshiPrivateReady=false;
-  const venues=['kalshi','polymarket-us'] as const,recoveries=new Map<Venue,VenueWsRecovery>();
+  const recoveries=new Map<Venue,VenueWsRecovery>();
   const reconnectSettings=live?new Map(venues.map(v=>[v,wsReconnectSettings(v)])):undefined;
   const recoveryPending=()=>[...recoveries.values()].some(r=>r.pending);
   let stopping=false,privateClosed=false,marketGen=0,feedGen=0,marketSockets:WebSocket[]=[],feedSockets:WebSocket[]=[],privateSockets:WebSocket[]=[];
@@ -121,16 +123,16 @@ export async function runStreaming(live:boolean){
   let feedFailure=false,marketFailure=false,inTick=false,inDiscovery=false,inReconcile=false,everReady=false,latestReady=false,desired:Quote[]=[];
   let marketFailureReason:string|undefined,feedFailureReason:string|undefined,discoveryError:string|undefined;
   let latestPlan:ReturnType<QuotePlanner['calculate']>|undefined,lastPauseKey:string|undefined,lastPauseLoggedAt=0;
-  const feeSchedules=live?new Map():new Map(await Promise.all(profile.kalshiSeries.map(async s=>[s,await loadKalshiFees(k.request,s)] as const)));
+  const feeSchedules=live?new Map():new Map(await Promise.all(profile.kalshiSeries.map(async s=>[s,await loadKalshiFees(k!.request,s)] as const)));
   const paper=live?undefined:new PaperTransport(cap,(q,size)=>{
     if(q.contract.venue!=='kalshi')return 0n;const series=q.contract.marketId.split('-')[0],f=feeSchedules.get(series);return f?kalshiFee(q.price,size,f.makerRatePpm):0n;
   },settings!,profile.cutoffSeconds);
   const onFatal=(reason:string)=>{manager?.halt(reason);log('Feed or account safety halt',{reason});};
   const marketScope=live&&profile.id==='15m-canary'?btc15mScope:undefined;
-  const snapshot=live?checkLiveStartup(await Promise.all([kalshiAccount(k,marketScope),polyAccount(p,marketScope)]),marketScope,(venue,ignored)=>log('Ignoring unrelated account exposure at live startup',{venue,ignoredPositions:ignored.positions,ignoredOpenOrders:ignored.orders})):await paper!.accounts();
+  const snapshot=live?checkLiveStartup(await readEnabledAccounts(k,p,venues,marketScope),marketScope,(venue,ignored)=>log('Ignoring unrelated account exposure at live startup',{venue,ignoredPositions:ignored.positions,ignoredOpenOrders:ignored.orders})):await paper!.accounts();
   const initialAccountSyncMs=Date.now();
-  const groupWindow=live?new KalshiGroupWindow(profile.timeframeSeconds*1000,Date.now()):undefined,groupLimit=live?kalshiGroupLimit():undefined;
-  const transport:LiveTransport=paper??await createLiveTransport(k,p,()=>privateStream?.ready===true&&!recoveryPending(),groupLimit!,()=>manager?.contracts??initial,profile.clipMax,groupWindow?.windowEndMs,marketScope,profile.strategy!.maxNetPosition);
+  const groupWindow=live&&venues.includes('kalshi')?new KalshiGroupWindow(profile.timeframeSeconds*1000,Date.now()):undefined,groupLimit=live?kalshiGroupLimit():undefined;
+  const transport:LiveTransport=paper??await createLiveTransport(k,p,()=>privateStream?.ready===true&&!recoveryPending(),groupLimit!,()=>manager?.contracts??initial,profile.clipMax,groupWindow?.windowEndMs,marketScope,profile.strategy!.maxNetPosition,venues);
   manager=new LiveManager(transport,ledger,cap,Date.now,message=>{setImmediate(()=>logThrottled(message,message,undefined,2000));},risk);
   manager.configureQuoteControls(profile.strategy!,profile.maxFeedAgeMs,profile.liveMinClipExplicit?profile.clipMin:undefined,profile);
   manager.bootstrap(snapshot);manager.track(contracts);if(paper)paper.manager=manager;
@@ -139,9 +141,10 @@ export async function runStreaming(live:boolean){
   const m=manager;
   const refresh=new RestRefreshWatchdog(initialDiscoveryMs,initialAccountSyncMs,log,onFatal);
   m.paperPolyQuoteCancelLeadMs=settings?.polyQuoteCancelLeadMs;
-  const inMaintenance=()=>maintenance.paused||polyMaintenance(Date.now());
-  const maintenancePending=()=>inMaintenance()||maintenance.recovering;
+  const inMaintenance=()=>!!maintenance?.paused||venues.includes('polymarket-us')&&polyMaintenance(Date.now());
+  const maintenancePending=()=>inMaintenance()||!!maintenance?.recovering;
   m.maintenancePending=maintenancePending;
+  m.wsRecoveryPending=recoveryPending;
   const settlementRetry=new PaperSettlementRetry();
   const guard=new ToxicityGuard([{cancelSide:(side,reason)=>m.cancelSide(side,reason),cancelAll:async reason=>{m.halt(reason);await m.waitEmergency();}}],{gammaPauseSeconds:profile.gammaPauseSeconds,gammaProtectWings:profile.gammaProtectWings,strategy:profile.strategy,externalGamma:expiryPauseEnabled(profile.strategy),maxFeedAgeMs:profile.maxFeedAgeMs,halfSpread:profile.minHalfSpreadInt/10000},e=>onFatal(String(e)));
   const l2Flow=new Map([['coinbase',new FlowZScore()],['kraken',new FlowZScore()]]);
@@ -163,7 +166,7 @@ export async function runStreaming(live:boolean){
   }
   let liveReconciled=false;const marketRecovery=new MarketSequenceRecovery();
   const resyncBooksFresh=()=>{const now=Date.now(),active=contracts.filter(c=>c.windowStartMs<=now&&now<c.windowEndMs);return !marketFailure&&active.every(c=>{const b=planner.books.get(c.venue+":"+c.marketId);return !!b&&now>=b.atMs&&now-b.atMs<=profile.maxFeedAgeMs;});};
-  const privateSubscribed=()=>kalshiPrivateReady&&privateStream?.ready===true;
+  const privateSubscribed=()=>enabledPrivateSubscribed(venues,venue=>venue==='kalshi'?kalshiPrivateReady:privateStream?.ready===true);
   const privateReady=()=>!live||(privateSubscribed()&&liveReconciled&&!recoveryPending());
   // Live sockets have independent generations. Public and private failures on the
   // same venue join one recovery attempt; healthy sockets keep receiving fills.
@@ -182,30 +185,30 @@ export async function runStreaming(live:boolean){
     if(!ids.length){marketFailures.delete(venue);marketStatus();return;}
     const valid=()=>!stopping&&!m.halted&&gen===marketEpochs.get(venue);
     const fail=(reason:string,detail:WsDisconnect)=>{if(!valid())return;
-      closeLiveMarket(venue);marketNeedsReconnect.add(venue);marketFailures.set(venue,reason);marketStatus();
-      planner.resetBooks();m.resetBooks();k.resetBooks();recoveries.get(venue)!.disconnected(reason,detail);
+      dispatchVenueDisconnect(recoveries,venue,reason,detail,()=>{closeLiveMarket(venue);marketNeedsReconnect.add(venue);marketFailures.set(venue,reason);marketStatus();
+        planner.resetBooks();m.resetBooks();k?.resetBooks();});
     };
     const book=(b:Parameters<typeof m.setBook>[0])=>{
-      rememberInput();m.setBook(b);k.observeBook(b);fastCancel(b.atMs);planner.book(b);marketConfirmed.add(venue);marketFailures.delete(venue);marketStatus();
+      rememberInput();m.setBook(b);k?.observeBook(b);fastCancel(b.atMs);planner.book(b);marketConfirmed.add(venue);marketFailures.delete(venue);marketStatus();
     };
     if(venue==='kalshi'){
-      const books=new KalshiBooks();liveMarketSockets.set(venue,openKalshiStream(env.ws,k.auth,ids,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b)book(b);kalshiTrade(f,atMs);},fail,()=>{},nativeSocket,false));
-    }else liveMarketSockets.set(venue,openPolyMarketStream(p.auth,ids,(_f,event)=>{if(valid()&&event.kind==='book')book(event.book);},(reason,kind,detail)=>fail(reason,detail??{kind:kind==='sequence_gap'?'transport':'fatal'})));
+      const books=new KalshiBooks();liveMarketSockets.set(venue,openKalshiStream(env.ws,k!.auth,ids,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b)book(b);kalshiTrade(f,atMs);},fail,()=>{},nativeSocket,false));
+    }else liveMarketSockets.set(venue,openPolyMarketStream(p!.auth,ids,(_f,event)=>{if(valid()&&event.kind==='book')book(event.book);},(reason,kind,detail)=>fail(reason,detail??{kind:kind==='sequence_gap'?'transport':'fatal'})));
   }
   function marketConnect(){
-    if(live){planner.resetBooks();m.resetBooks();k.resetBooks();for(const venue of venues){const recovery=recoveries.get(venue);recovery?.invalidateDiscovery();if(!marketNeedsReconnect.has(venue))try{openLiveMarket(venue);}catch(e){onFatal('Market connection failed: '+errorDetails(e).message);}}return;}
+    if(live){planner.resetBooks();m.resetBooks();k?.resetBooks();for(const venue of venues){const recovery=recoveries.get(venue);recovery?.invalidateDiscovery();if(!marketNeedsReconnect.has(venue))try{openLiveMarket(venue);}catch(e){onFatal('Market connection failed: '+errorDetails(e).message);}}return;}
 
-    clearTimeout(marketRetry);marketRetry=undefined;const gen=++marketGen;for(const ws of marketSockets)ws.close();marketSockets=[];planner.resetBooks();m.resetBooks();k.resetBooks();marketFailure=false;marketFailureReason=undefined;
+    clearTimeout(marketRetry);marketRetry=undefined;const gen=++marketGen;for(const ws of marketSockets)ws.close();marketSockets=[];planner.resetBooks();m.resetBooks();k?.resetBooks();marketFailure=false;marketFailureReason=undefined;
     const books=new KalshiBooks(),valid=()=>!stopping&&!marketFailure&&gen===marketGen;
     const fail=(reason:string,kind?:"sequence_gap")=>{if(!valid())return;marketFailure=true;marketFailureReason=reason;
-      if(kind==='sequence_gap'){marketRecovery.invalidate(Date.now());liveReconciled=false;latestReady=false;planner.resetBooks();m.resetBooks();k.resetBooks();}
+      if(kind==='sequence_gap'){marketRecovery.invalidate(Date.now());liveReconciled=false;latestReady=false;planner.resetBooks();m.resetBooks();k?.resetBooks();}
       void m.cancelAll(reason);
       if(kind!=='sequence_gap'&&live&&everReady&&(!inMaintenance()||/frame error|parse|subscription/i.test(reason)))onFatal(reason);
       marketRetry=setTimeout(marketConnect,2000);
     };
     const tickers=contracts.filter(c=>c.venue==='kalshi').map(c=>c.marketId),slugs=contracts.filter(c=>c.venue==='polymarket-us').map(c=>c.marketId);
-    if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){rememberInput();m.setBook(b);paper?.step({kind:'book',atMs,book:b});fastCancel(atMs);planner.book(b);}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},reason=>fail(reason),()=>{},nativeSocket,false));
-    if(slugs.length)marketSockets.push(openPolyMarketStream(p.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book'){rememberInput();m.setBook(event.book);}paper?.step(event);if(event.kind==='book'){fastCancel(event.atMs);planner.book(event.book);}},fail));
+    if(tickers.length)marketSockets.push(openKalshiStream(env.ws,k!.auth,tickers,f=>{if(!valid())return;const atMs=Date.now(),b=books.handle(f,atMs);if(b){rememberInput();m.setBook(b);paper?.step({kind:'book',atMs,book:b});fastCancel(atMs);planner.book(b);}const trade=kalshiTrade(f,atMs);if(trade)paper?.step(trade);},reason=>fail(reason),()=>{},nativeSocket,false));
+    if(slugs.length)marketSockets.push(openPolyMarketStream(p!.auth,slugs,(_f,event)=>{if(!valid())return;if(event.kind==='book'){rememberInput();m.setBook(event.book);}paper?.step(event);if(event.kind==='book'){fastCancel(event.atMs);planner.book(event.book);}},fail));
   }
   function priceConnect(){
     clearTimeout(feedRetry);feedRetry=undefined;const gen=++feedGen;for(const ws of feedSockets)ws.close();feedSockets=[];feedFailure=false;feedFailureReason=undefined;planner.resetFeeds();m.resetUnderlying();for(const source of l2Flow.keys())l2Flow.set(source,new FlowZScore());
@@ -226,13 +229,13 @@ export async function runStreaming(live:boolean){
   }
   function privateFail(venue:Venue,reason:string,detail:WsDisconnect){
     if(privateClosed||stopping||m.halted)return;
-    closeLivePrivate(venue);liveReconciled=false;latestReady=false;desired=[];recoveries.get(venue)!.disconnected(reason,detail);
+    dispatchVenueDisconnect(recoveries,venue,reason,detail,()=>{closeLivePrivate(venue);liveReconciled=false;latestReady=false;desired=[];});
   }
   function openKalshiPrivate(){
     closeLivePrivate('kalshi');privateNeedsReconnect.delete('kalshi');const gen=kalshiPrivateEpoch,subscribed=new KalshiPrivateSubscriptions();
     const valid=()=>!privateClosed&&gen===kalshiPrivateEpoch;
     const fail=(reason:string,detail:WsDisconnect)=>{if(valid())privateFail('kalshi',reason,detail);};
-    privateSockets.push(openKalshiStream(env.ws,k.auth,[],f=>{
+    privateSockets.push(openKalshiStream(env.ws,k!.auth,[],f=>{
       if(!valid())return;
       subscribed.observe(f);kalshiPrivateReady=subscribed.ready;
       if(marketScope&&(f.type==='fill'||f.type==='user_order')){const x=object(f.msg);if(!m.acceptsPrivateMarket('kalshi',privateId(f.type==='fill'?x.market_ticker??x.ticker:x.ticker??x.market_ticker,'Kalshi private ticker'),privateId(x.order_id,'Kalshi order_id'),typeof x.client_order_id==='string'?x.client_order_id:undefined))return;}
@@ -249,33 +252,33 @@ export async function runStreaming(live:boolean){
   }
   function privateConnect(){
     if(!live)return;
-    privateStream=new PolyPrivateStream(p,f=>{if(privateClosed)return;if(marketScope&&'orderSubscriptionUpdate' in f){const o=object(object(object(f.orderSubscriptionUpdate).execution).order);if(!m.acceptsPrivateMarket('polymarket-us',privateId(o.marketSlug,'PolyUS order.marketSlug'),privateId(o.id,'PolyUS order.id')))return;}const fill=parsePolyFill(f);if(fill)m.onFill(fill);const obs=parsePolyOrderUpdate(f);if(obs)m.onOrder(obs);},(reason,detail)=>privateFail('polymarket-us',reason,detail),nativeSocket,marketScope,()=>m.noteUnrelatedActivity('polymarket-us'));
-    try{openKalshiPrivate();privateStream.connect();}catch(e){onFatal('Private connection failed: '+errorDetails(e).message);}
+    if(p)privateStream=new PolyPrivateStream(p,f=>{if(privateClosed)return;if(marketScope&&'orderSubscriptionUpdate' in f){const o=object(object(object(f.orderSubscriptionUpdate).execution).order);if(!m.acceptsPrivateMarket('polymarket-us',privateId(o.marketSlug,'PolyUS order.marketSlug'),privateId(o.id,'PolyUS order.id')))return;}const fill=parsePolyFill(f);if(fill)m.onFill(fill);const obs=parsePolyOrderUpdate(f);if(obs)m.onOrder(obs);},(reason,detail)=>privateFail('polymarket-us',reason,detail),nativeSocket,marketScope,()=>m.noteUnrelatedActivity('polymarket-us'));
+    try{if(k)openKalshiPrivate();privateStream?.connect();}catch(e){onFatal('Private connection failed: '+errorDetails(e).message);}
   }
   if(live)for(const venue of venues)recoveries.set(venue,new VenueWsRecovery(venue,{
     connect:()=>{
       if(privateNeedsReconnect.has(venue)){if(venue==='kalshi')openKalshiPrivate();else{privateNeedsReconnect.delete(venue);privateStream!.connect();}}
       if(marketNeedsReconnect.has(venue))openLiveMarket(venue);
     },
-    close:()=>{closeLivePrivate(venue);closeLiveMarket(venue);marketNeedsReconnect.add(venue);marketFailures.set(venue,'WS reconnect bootstrap timed out');marketStatus();planner.resetBooks();m.resetBooks();k.resetBooks();},
+    close:()=>{closeLivePrivate(venue);closeLiveMarket(venue);marketNeedsReconnect.add(venue);marketFailures.set(venue,'WS reconnect bootstrap timed out');marketStatus();planner.resetBooks();m.resetBooks();k?.resetBooks();},
     subscribed:()=>!privateNeedsReconnect.has(venue)&&!marketNeedsReconnect.has(venue)&&marketSubscribed(venue)&&(venue==='kalshi'?kalshiPrivateReady:privateStream?.ready===true),
     stopped:()=>stopping||privateClosed||m.halted,
     pause:reason=>{liveReconciled=false;latestReady=false;desired=[];log('Venue WS recovery; pausing managed quotes',{venue,reason});void m.cancelAll('venue WS recovery: '+venue).catch(e=>onFatal(errorDetails(e).message));},
     halt:onFatal,report:log
   },reconnectSettings!.get(venue)!));
   const runtimeState=(now:number):RuntimeQuoteState=>({stopping,managerHalted:m.halted,haltReason:m.reason,adverseSelectionCooldownUntil:m.adverseSelectionCooldownUntil,kalshiGroupBlockedUntil:groupWindow?.blocked(now)?groupWindow.windowEndMs:undefined,guardHalted:guard.isHalted,marketFailure,marketFailureReason,marketSequenceRecovery:marketRecovery.pending,feedFailure,feedFailureReason,
-    privateReady:privateReady(),polyPrivateRecovery:recoveries.get('polymarket-us')?.pending,kalshiPrivateRecovery:recoveries.get('kalshi')?.pending,live,discoveryAgeMs:now-refresh.lastSuccessfulDiscoveryMs,accountAgeMs:now-refresh.lastSuccessfulAccountSyncMs,maintenance:maintenance.paused||polyMaintenance(now),kalshiMaintenance:maintenance.paused,maintenanceRecovery:maintenance.recovering,kalshiStatusUnknown:!maintenance.known});
+    privateReady:privateReady(),polyPrivateRecovery:recoveries.get('polymarket-us')?.pending,kalshiPrivateRecovery:recoveries.get('kalshi')?.pending,live,discoveryAgeMs:now-refresh.lastSuccessfulDiscoveryMs,accountAgeMs:now-refresh.lastSuccessfulAccountSyncMs,maintenance:!!maintenance?.paused||venues.includes('polymarket-us')&&polyMaintenance(now),kalshiMaintenance:maintenance?.paused,maintenanceRecovery:maintenance?.recovering,kalshiStatusUnknown:!!maintenance&&!maintenance.known});
   const canQuote=()=>runtimeQuoteBlocks(runtimeState(Date.now())).length===0;
   function readiness(now:number,state=runtimeState(now)){
     const pricing=planner.diagnostics(now,contracts,latestPlan);
     const paperBankroll=settings?.trackBankroll?Object.fromEntries((['kalshi','polymarket-us'] as const).map(venue=>[venue,{bankrollMicros:String(m.capital.paperBankroll(venue)),availableMicros:String(m.capital.available(venue)),quotePaused:m.capital.paperBankroll(venue)===0n,reason:m.capital.paperBankroll(venue)===0n?'paper bankroll depleted':undefined}])):undefined;
-    return {blockedBy:[...runtimeQuoteBlocks(state),...pricing.reasons],runtime:{...state,lastSuccessfulDiscoveryMs:refresh.lastSuccessfulDiscoveryMs,lastSuccessfulAccountSyncMs:refresh.lastSuccessfulAccountSyncMs,discoveryError,kalshiExchangeStatus:maintenance.diagnostics,polyPrivateRecovery:recoveries.get('polymarket-us')?.diagnostics,kalshiPrivateRecovery:recoveries.get('kalshi')?.diagnostics},pricing,paperBankroll};
+    return {blockedBy:[...runtimeQuoteBlocks(state),...pricing.reasons],runtime:{...state,lastSuccessfulDiscoveryMs:refresh.lastSuccessfulDiscoveryMs,lastSuccessfulAccountSyncMs:refresh.lastSuccessfulAccountSyncMs,discoveryError,enabledVenues:venues,kalshiExchangeStatus:maintenance?.diagnostics,polyPrivateRecovery:recoveries.get('polymarket-us')?.diagnostics,kalshiPrivateRecovery:recoveries.get('kalshi')?.diagnostics},pricing,paperBankroll};
   }
   marketConnect();priceConnect();privateConnect();
-  const stopWarmup=live?scheduleSocketWarmup(profile.timeframeSeconds*1000,async()=>{const results=await Promise.allSettled([k.warmup(),p.warmup()]);results.forEach((r,i)=>{if(r.status==='rejected')logThrottled('REST socket warmup failed',String(i),{venue:i===0?'kalshi':'polymarket-us',...errorDetails(r.reason)},15000);});},e=>log('REST warmup scheduling failed',errorDetails(e))):()=>{};
+  const stopWarmup=live?scheduleSocketWarmup(profile.timeframeSeconds*1000,async()=>{const results=await Promise.allSettled(venues.map(v=>v==='kalshi'?k!.warmup():p!.warmup()));results.forEach((r,i)=>{if(r.status==='rejected')logThrottled('REST socket warmup failed',String(i),{venue:venues[i],...errorDetails(r.reason)},15000);});},e=>log('REST warmup scheduling failed',errorDetails(e))):()=>{};
   let lastDiscoveryAttemptMs=0;
   const quoteWatchdog=setInterval(()=>{if(stopping)return;try{const now=Date.now();for(const recovery of recoveries.values())recovery.poll();if(!m.halted&&[...recoveries.values()].some(r=>r.discoveryTicket()!==undefined)&&now-lastDiscoveryAttemptMs>=1000)runDiscovery();refresh.poll(now,{stopping,halted:m.halted,live,maintenance:inMaintenance(),privateRecovery:recoveryPending(),inDiscovery,inReconcile});paper?.step({kind:'clock',atMs:now});fastCancel(now);}catch(e){onFatal(String(e));}},Math.min(50,quoteTtlMs(profile.strategy!)));
-  const maintenancePoll=setInterval(()=>{if(stopping||maintenance.busy)return;void maintenance.poll().then(()=>{if(maintenance.paused){liveReconciled=false;void m.cancelAll('Kalshi maintenance',false);}});},5000);
+  const maintenancePoll=setInterval(()=>{if(stopping||!maintenance||maintenance.busy)return;void maintenance.poll().then(()=>{if(maintenance.paused){liveReconciled=false;void m.cancelAll('Kalshi maintenance',false);}});},5000);
   const tick=setInterval(()=>{
     if(stopping||inTick)return;inTick=true;
     const tickStarted=actionClock();
@@ -308,10 +311,10 @@ export async function runStreaming(live:boolean){
   function runDiscovery(){if(stopping||inDiscovery)return;inDiscovery=true;lastDiscoveryAttemptMs=Date.now();const tickets=[...recoveries.values()].map(r=>[r,r.discoveryTicket()] as const);void discoverMarkets(k,p,rules,profile).then(async next=>{
     if(stopping)return;if(!inMaintenance())await transport.ensureGroups?.(next);if(stopping)return;discoveryError=undefined;const changed=subscriptionKey(contracts)!==subscriptionKey(next);if(changed){await m.cancelAll('market rollover');contracts=next;m.track(next);marketConnect();log('Market subscriptions rolled',{markets:next.length});}else{contracts=next;m.track(next);}
     if(!stopping&&!m.halted){refresh.discoverySucceeded(Date.now());for(const [r,ticket] of tickets)r.discoverySucceeded(ticket);}
-  }).catch(e=>{discoveryError=errorDetails(e).message;logThrottled('Market discovery failed','discovery',errorDetails(e),15000);/* The independent watchdog handles stale discovery even if this promise never settles. */}).finally(()=>{inDiscovery=false;});}
+  }).catch(e=>{const detail=errorDetails(e);discoveryError=detail.message;logThrottled('Market discovery failed','discovery',detail,15000);if(live&&[401,403].includes(Number(detail.status)))onFatal('market discovery authentication failed: '+detail.message);/* The independent watchdog handles stale discovery even if this promise never settles. */}).finally(()=>{inDiscovery=false;});}
   const discovery=setInterval(runDiscovery,15000);
   const reconciliation=setInterval(()=>{if(stopping||inReconcile)return;inReconcile=true;void (async()=>{
-    const epoch=maintenance.generation,startedPaused=inMaintenance(),recoveryGen=marketRecovery.generation,marketGenAtStart=marketGen,recoveryFrom=marketRecovery.fromMs;
+    const epoch=maintenance?.generation??0,startedPaused=inMaintenance(),recoveryGen=marketRecovery.generation,marketGenAtStart=marketGen,recoveryFrom=marketRecovery.fromMs;
     if(live){
       const subscribed=privateSubscribed(),privateGen=privateEpoch,privateFrom=[...recoveries.values()].flatMap(r=>r.fromMs===undefined?[]:[r.fromMs]),tickets=[...recoveries.values()].map(r=>[r,r.reconciliationTicket()] as const);
       // Continue strict REST checks (including cancel deadlines) while disconnected.
@@ -319,22 +322,22 @@ export async function runStreaming(live:boolean){
       const rolloverFrom=groupWindow&&Date.now()>=groupWindow.windowEndMs?groupWindow.windowEndMs:undefined;
       const boundaries=[rolloverFrom,recoveryFrom,...privateFrom].filter((x):x is number=>x!==undefined),cleanFrom=boundaries.length?Math.max(...boundaries):undefined;
       const ok=await m.reconcile(c=>settlement(k,p,c),cleanFrom);
-      if(ok&&!m.halted&&!startedPaused&&!inMaintenance()&&epoch===maintenance.generation){refresh.accountSucceeded(Date.now());if(subscribed&&privateSubscribed()&&privateGen===privateEpoch&&marketGenAtStart===marketGen){
+      if(ok&&!m.halted&&!startedPaused&&!inMaintenance()&&epoch===(maintenance?.generation??0)){refresh.accountSucceeded(Date.now());if(subscribed&&privateSubscribed()&&privateGen===privateEpoch&&marketGenAtStart===marketGen){
       if(groupWindow&&rolloverFrom!==undefined&&!m.submitting&&!m.registry.active.length&&!inDiscovery){
         const rolled=await groupWindow.rollover(Date.now(),true,end=>transport.rotateGroups!(contracts,end));
         if(rolled){ledger.record('group-rollover:'+groupWindow.windowEndMs,'kalshi_group_rollover',Date.now(),{windowEndMs:groupWindow.windowEndMs,groupLimit});log('Kalshi order groups rotated',{windowEndMs:groupWindow.windowEndMs,groupLimit});}
       }
       if(marketRecovery.pending&&recoveryFrom!==undefined&&marketGenAtStart===marketGen&&marketRecovery.confirm(recoveryGen,resyncBooksFresh(),!m.halted&&!m.submitting&&!m.registry.active.length))log('PolyUS market sequence resynced after clean reconciliation');
-      if(stopping||m.halted||!privateSubscribed()||privateGen!==privateEpoch||marketGenAtStart!==marketGen||epoch!==maintenance.generation||inMaintenance())return;
+      if(stopping||m.halted||!privateSubscribed()||privateGen!==privateEpoch||marketGenAtStart!==marketGen||epoch!==(maintenance?.generation??0)||inMaintenance())return;
       for(const [r,ticket] of tickets)r.confirm(ticket,!m.submitting&&!m.registry.active.length);
-      if(!marketRecovery.pending&&!recoveryPending()&&!m.halted)liveReconciled=true;maintenance.confirmReconciled(epoch);
+      if(!marketRecovery.pending&&!recoveryPending()&&!m.halted)liveReconciled=true;maintenance?.confirmReconciled(epoch);
     }}}
     else{let ok=true;for(const c of m.contracts){if(c.windowEndMs<=Date.now()&&m.hasExposure(c)){if(!await settlementRetry.run(c,()=>settlement(k,p,c),yes=>m.settle(c,yes)))ok=false;}}
       // Paper uses its simulated account and order state, not authenticated live positions.
-      if(maintenance.recovering&&!startedPaused&&ok&&!m.halted&&!m.submitting&&!m.registry.active.length){await paper!.accounts();if(!m.submitting&&!m.registry.active.length&&!inMaintenance())maintenance.confirmReconciled(epoch);}}
-  })().catch(e=>{if(m.halted)return;const detail=errorDetails(e);log('Settlement/account reconciliation failed',detail);if(!maintenancePending()||!transientReadError(e))onFatal('settlement/account reconciliation failed: '+detail.message);}).finally(()=>{refresh.accountAttemptFinished(Date.now());inReconcile=false;});},5000);
-  const status=setInterval(()=>log('Streaming status',{mode:live?'live':'paper',ready:latestReady&&canQuote(),halted:m.halted,reason:m.reason,markets:contracts.length,orders:m.registry.active.length,pnl:JSON.parse(stringify(ledger.summary())),defenseCooldowns:m.defenseCooldowns,kalshiCreateGuard:k.createGuardDiagnostics,polyCreateGuard:p.createGuardDiagnostics,...(risk?{sessionPnlMicros:String(m.sessionPnlMicros),sessionMaxLossMicros:String(risk.sessionMaxLossMicros)}:{}),...readiness(Date.now())}),15000);
-  log('Streaming runtime started',{mode,database:path,markets:contracts.length,capitalUsd:Number(cap)/1000000,paperBreakerMode:breakerMode,...(risk?{sessionMaxLossUsd:Number(risk.sessionMaxLossMicros)/1000000,liveMinClipContracts:profile.clipMin/100,liveMaxClipContracts:profile.clipMax/100,kalshiOrderGroupContractLimit:groupLimit}:{})});
+      if(maintenance?.recovering&&!startedPaused&&ok&&!m.halted&&!m.submitting&&!m.registry.active.length){await paper!.accounts();if(!m.submitting&&!m.registry.active.length&&!inMaintenance())maintenance?.confirmReconciled(epoch);}}
+  })().catch(e=>{if(m.halted)return;const detail=errorDetails(e);log('Settlement/account reconciliation failed',detail);if(!(maintenancePending()||recoveryPending())||!transientReadError(e))onFatal('settlement/account reconciliation failed: '+detail.message);}).finally(()=>{refresh.accountAttemptFinished(Date.now());inReconcile=false;});},5000);
+  const status=setInterval(()=>log('Streaming status',{mode:live?'live':'paper',ready:latestReady&&canQuote(),halted:m.halted,reason:m.reason,markets:contracts.length,orders:m.registry.active.length,pnl:JSON.parse(stringify(ledger.summary())),defenseCooldowns:m.defenseCooldowns,enabledVenues:venues,kalshiCreateGuard:k?.createGuardDiagnostics,polyCreateGuard:p?.createGuardDiagnostics,...(risk?{sessionPnlMicros:String(m.sessionPnlMicros),sessionMaxLossMicros:String(risk.sessionMaxLossMicros)}:{}),...readiness(Date.now())}),15000);
+  log('Streaming runtime started',{mode,database:path,markets:contracts.length,enabledVenues:venues,capitalUsd:Number(cap)/1000000,paperBreakerMode:breakerMode,...(risk?{sessionMaxLossUsd:Number(risk.sessionMaxLossMicros)/1000000,liveMinClipContracts:profile.clipMin/100,liveMaxClipContracts:profile.clipMax/100,kalshiOrderGroupContractLimit:groupLimit}:{})});
   await new Promise<void>(resolve=>{let shutdown=false;const stop=()=>{if(shutdown)return;shutdown=true;stopping=true;stopWarmup();clearInterval(quoteWatchdog);clearInterval(tick);clearInterval(discovery);clearInterval(reconciliation);clearInterval(status);clearInterval(maintenancePoll);clearTimeout(marketRetry);clearTimeout(feedRetry);void (async()=>{
     let authoritative:number|null=null;
     if(live){m.halt('operator shutdown');await m.waitEmergency();while(m.submitting||inReconcile||inDiscovery)await new Promise(r=>setTimeout(r,100));await m.cancelAll('operator shutdown');await transport.emergency().catch(()=>log('Emergency cancellation unconfirmed; check exchange manually'));await m.reconcile(c=>settlement(k,p,c));

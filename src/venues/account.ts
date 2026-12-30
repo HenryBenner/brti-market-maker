@@ -56,9 +56,10 @@ export async function polyRecentTradeCount(p:Pick<PolyClient,'request'>,market:s
 }
 export interface PositionRecoveryEvidence {venueQty:QtyInt;recentFillCount:number}
 /** Scoped read-only diagnostic. The normal account reconciliation remains authoritative. */
-export async function positionRecoveryEvidence(k:Pick<KalshiClient,'request'>,p:Pick<PolyClient,'request'>,venue:Venue,market:string,sinceMs:number):Promise<PositionRecoveryEvidence>{
+export async function positionRecoveryEvidence(k:Pick<KalshiClient,'request'>|undefined,p:Pick<PolyClient,'request'>|undefined,venue:Venue,market:string,sinceMs:number):Promise<PositionRecoveryEvidence>{
   return readContext({venue,market,operation:'account'},async()=>{
     if(venue==='kalshi'){
+      if(!k)throw new Error('Kalshi disabled');
       const ticker=encodeURIComponent(market),minTs=Math.max(0,Math.floor(sinceMs/1000));
       const [fills,positions]=await Promise.all([
         k.request('GET','/trade-api/v2/portfolio/fills?limit=100&ticker='+ticker+'&min_ts='+minTs,undefined,'emergency'),
@@ -68,6 +69,7 @@ export async function positionRecoveryEvidence(k:Pick<KalshiClient,'request'>,p:
       if(rows.length>1||rows.some(row=>privateId(row.ticker,'Kalshi position ticker')!==market))throw new Error('Kalshi recovery position scope mismatch');
       return {venueQty:rows.length?privateQty(rows[0].position_fp,'Kalshi position_fp',true):qty(0),recentFillCount:array(object(fills).fills).length};
     }
+    if(!p)throw new Error('PolyUS disabled');
     const [recentFillCount,positions]=await Promise.all([polyRecentTradeCount(p,market),polyPositions(p,(v,m)=>v===venue&&m===market,undefined,'emergency')]);
     if(positions.length>1)throw new Error('duplicate PolyUS recovery position');
     return {venueQty:positions[0]?.netYes??qty(0),recentFillCount};
@@ -93,14 +95,16 @@ export async function polyAccount(p:Pick<PolyClient,'request'>,scope?:MarketScop
   const ignored={positions:0,orders:0},positions=await polyPositions(p,scope,()=>ignored.positions++);
   return {venue:'polymarket-us',free,total:total>free?total:free,positions,orders:scopedOrders(array(object(orders).orders),'polymarket-us',scope,ignored),...(scope?{ignored}:{})};});
 }
-export async function orderStatus(k:Pick<KalshiClient,'request'>,p:Pick<PolyClient,'request'>,venue:Venue,id:string,priority:RequestPriority=false):Promise<OrderObservation>{
-  const x=venue==='kalshi'?object(await k.request('GET','/trade-api/v2/portfolio/orders/'+encodeURIComponent(id),undefined,priority)):object(await p.request('GET','/v1/order/'+encodeURIComponent(id),undefined,priority));
+export async function orderStatus(k:Pick<KalshiClient,'request'>|undefined,p:Pick<PolyClient,'request'>|undefined,venue:Venue,id:string,priority:RequestPriority=false):Promise<OrderObservation>{
+  if(venue==='kalshi'&&!k||venue==='polymarket-us'&&!p)throw new Error('order status on disabled venue');
+  const x=venue==='kalshi'?object(await k!.request('GET','/trade-api/v2/portfolio/orders/'+encodeURIComponent(id),undefined,priority)):object(await p!.request('GET','/v1/order/'+encodeURIComponent(id),undefined,priority));
   const order=venue==='kalshi'?kalshiOrder(x.order):polyOrder(x.order);if(order.id!==id)throw new Error('order-status identity mismatch');return order;
 }
-export async function settlement(k:Pick<KalshiClient,'market'>,p:Pick<PolyClient,'publicGet'>,c:CanonicalContract):Promise<boolean|undefined>{
+export async function settlement(k:Pick<KalshiClient,'market'>|undefined,p:Pick<PolyClient,'publicGet'>|undefined,c:CanonicalContract):Promise<boolean|undefined>{
   return readContext({venue:c.venue,market:c.marketId,operation:'settlement'},async()=>{
   try{
-    if(c.venue==='kalshi'){const x=object(object(await k.market(c.marketId)).market);if(x.status!=='finalized'&&x.status!=='settled')return;return x.result==='yes'?true:x.result==='no'?false:undefined;}
+    if(c.venue==='kalshi'){if(!k)throw new Error('Kalshi disabled');const x=object(object(await k.market(c.marketId)).market);if(x.status!=='finalized'&&x.status!=='settled')return;return x.result==='yes'?true:x.result==='no'?false:undefined;}
+    if(!p)throw new Error('PolyUS disabled');
     const m=object(object(await p.publicGet('/v1/market/slug/'+encodeURIComponent(c.marketId))).market);if(m.slug!==c.marketId||m.closed!==true)return;
     const x=object(await p.publicGet('/v1/markets/'+encodeURIComponent(c.marketId)+'/settlement'));if(x.slug!==c.marketId)throw new Error('settlement identity mismatch');return x.settlement===1||x.settlement==='1'?true:x.settlement===0||x.settlement==='0'?false:undefined;
   }catch(e){if(e instanceof HttpError&&e.status===404)return;throw e;}});
