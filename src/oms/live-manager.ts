@@ -8,7 +8,7 @@ import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
 import {scopedAccounts,type MarketScope} from '../venues/market-scope.js';
 import type {AccountSnapshot,OrderObservation,PositionRecoveryEvidence} from '../venues/account.js';
-import {errorDetails,readContext,transientReadError,freshOrderStatusNotFound,isNotFound,sleepMs,type HttpError} from '../venues/common.js';
+import {errorDetails,readContext,transientReadError,transientPollError,VenueReadError,freshOrderStatusNotFound,isNotFound,sleepMs,type HttpError} from '../venues/common.js';
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
 import {KalshiCreateSkipped,type CreateSkipReason} from '../venues/kalshi/create-guard.js';
@@ -97,6 +97,8 @@ export class LiveManager{
   private readonly scopedDiscrepancies=new Map<Venue,bigint>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
   private readonly haltedReconcileErrors=new Set<string>();
+  private reconcileReadError?:unknown;
+  get lastReconcileReadError(){return this.reconcileReadError;}
   private cooldownUntil?:number;private edgeResetAt?:number;private sessionPnlBaseline=0n;
   constructor(readonly transport:LiveTransport,readonly ledger:Ledger,cap:bigint,private readonly clock=Date.now,private readonly report:(s:string)=>void=console.error,private readonly risk:LiveRiskConfig|false=transport.paperTrackBankroll!==undefined||transport.paperQuoteCancelLeadMs!==undefined?false:liveRiskConfig(900,{})){this.inventoryLimit=transport.maxNetPosition;this.registry=new OrderRegistry(o=>ledger.order(o));this.capital=new CapitalAllocator(cap,true,cap/2n,transport.paperTrackBankroll===true);}
   get halted(){return !!this.failure;}
@@ -528,6 +530,7 @@ export class LiveManager{
     return !this.halted;
   }
   async reconcile(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>,cleanRolloverFromMs?:number){
+    this.reconcileReadError=undefined;
     if(!this.armed)return false;
     try{
       for(;;){
@@ -542,6 +545,7 @@ export class LiveManager{
       }
     }catch(e){
       const detail=errorDetails(e);
+      if(!this.halted&&e instanceof VenueReadError&&transientPollError(e)){this.reconcileReadError=e;this.report('Account reconciliation read deferred '+JSON.stringify(detail));return false;}
       const diagnosticKey=e instanceof PositionDiscrepancyError?e.diagnosticKey:detail.message;
       if(!this.halted){this.report('Account reconciliation failed '+JSON.stringify(detail));if(!this.deferMaintenanceRead(e)){this.haltedReconcileErrors.add(diagnosticKey);this.halt(detail.message);}}
       else if(detail.message!==this.reason&&!this.haltedReconcileErrors.has(diagnosticKey)){
@@ -598,7 +602,15 @@ export class LiveManager{
         if(!this.quarantined(obs.venue,obs.marketId)&&!this.marketQuarantine(obs.venue,obs.marketId,'missing private fills',this.venueNet.get(key)??0,null))throw new Error('missing private fills');
         isolate(key);
       }
-      const before=this.registry.all.reduce((n,o)=>n+o.filled,0),accounts=this.scopeSnapshot(await this.transport.accounts()),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
+      const before=this.registry.all.reduce((n,o)=>n+o.filled,0);
+      let raw:Awaited<ReturnType<LiveTransport['accounts']>>;
+      try{raw=await this.transport.accounts();}catch(e){
+        // This boundary is strictly a snapshot read, even for adapters which
+        // return a raw AbortError. Do not install partial balances or freshness.
+        if(!this.halted&&transientPollError(e)){this.reconcileReadError=e;this.report('Account reconciliation read deferred '+JSON.stringify(errorDetails(e)));return false;}
+        throw e;
+      }
+      const accounts=this.scopeSnapshot(raw),after=this.registry.all.reduce((n,o)=>n+o.filled,0);
       if(!exactVenueSnapshot(this.transport.enabledVenues??ALL_VENUES,accounts))throw new Error('incomplete account reconciliation snapshot');
       let positionsVerified=true,positionDeferred=false;
       const settlements=new Map<string,{contract:CanonicalContract;yes:boolean}>();

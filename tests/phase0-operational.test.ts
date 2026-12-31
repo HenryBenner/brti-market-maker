@@ -79,29 +79,29 @@ test('5s REST discovery/account deadline aborts fetch including adapter that ign
 });
 
 const state={stopping:false,halted:false,live:true,maintenance:false,privateRecovery:false,inDiscovery:true,inReconcile:true};
-test('independent watchdog halts a wedged discovery or account read even if no promise rejects',()=>{
+test('independent watchdog warns and keeps stale discovery/account ages without halting',()=>{
   for(const kind of ['discovery','account'] as const){
-    const logs:unknown[]=[],halts:string[]=[],now=100_000;
-    const w=new RestRefreshWatchdog(kind==='discovery'?now-DISCOVERY_STALE_MS:now,kind==='account'?now-ACCOUNT_SYNC_STALE_MS:now,(_m,data)=>logs.push(data),r=>halts.push(r));
-    w.poll(now,state);assert.equal(logs.length,1);assert.match(halts[0],new RegExp(kind+' stale'));
-    w.poll(now+1000,{...state,halted:true});assert.equal(halts.length,1);
+    const logs:Record<string,unknown>[]=[],now=100_000;
+    const w=new RestRefreshWatchdog(kind==='discovery'?now-DISCOVERY_STALE_MS:now,kind==='account'?now-ACCOUNT_SYNC_STALE_MS:now,(_m,data)=>logs.push(data));
+    w.poll(now,state);assert.equal(logs.length,1);assert.equal(logs[0].kind,kind);assert.match(String(logs[0].action),/quoting paused/);
+    w.poll(now+1000,state);assert.equal(logs.length,1);
   }
 });
-test('watchdog preserves ongoing bounded reconciliation deferrals and maintenance; stalled retries still halt',()=>{
-  let warns=0;const halts:string[]=[],w=new RestRefreshWatchdog(0,0,()=>warns++,r=>halts.push(r));
-  w.poll(60000,{...state,maintenance:true});assert.equal(warns,2);assert.equal(halts.length,0);
+test('watchdog retains stale ages during maintenance and stalled retries; success resets warning',()=>{
+  let warns=0;const w=new RestRefreshWatchdog(0,0,()=>warns++);
+  w.poll(60000,{...state,maintenance:true});assert.equal(warns,2);
   w.accountAttemptFinished(65000);w.discoverySucceeded(65000);
-  w.poll(65000,state);assert.equal(halts.length,0);
-  w.poll(80000,state);assert.match(halts[0],/account stale/);
-  const shutdown=new RestRefreshWatchdog(0,0,()=>assert.fail('should not warn during shutdown'),()=>assert.fail('should not halt during shutdown'));
+  w.poll(65000,state);w.poll(80000,state);assert.equal(warns,2);assert.equal(w.lastSuccessfulAccountSyncMs,0);
+  w.accountSucceeded(80000);w.poll(95000,state);assert.equal(warns,3);
+  const shutdown=new RestRefreshWatchdog(0,0,()=>assert.fail('should not warn during shutdown'));
   shutdown.poll(100000,{...state,stopping:true});
 });
-test('watchdog does not halt stale account or discovery during transient venue recovery',()=>{
-  const halts:string[]=[],w=new RestRefreshWatchdog(0,0,()=>{},r=>halts.push(r));
-  w.poll(20000,{...state,privateRecovery:true});assert.equal(halts.length,0);
-  w.poll(120000,{...state,privateRecovery:true});assert.equal(halts.length,0);
+test('watchdog keeps stale account/discovery gates closed during transient venue recovery',()=>{
+  let warnings=0;const w=new RestRefreshWatchdog(0,0,()=>warnings++);
+  w.poll(20000,{...state,privateRecovery:true});assert.equal(warnings,1);
+  w.poll(120000,{...state,privateRecovery:true});assert.equal(warnings,2);
   w.accountSucceeded(121000);w.discoverySucceeded(121000);assert.equal(w.lastSuccessfulAccountSyncMs,121000);
-  w.poll(121000,state);assert.equal(halts.length,0);
+  w.poll(121000,state);assert.equal(warnings,2);
 });
 
 for(const side of ['BID','ASK'] as const)test(side+' inventory reserves outstanding size across both venues during concurrent placement and cancel',async t=>{

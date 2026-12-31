@@ -4,7 +4,7 @@ import {strategySettings} from '../config/strategy.js';
 import {qty,parseQty,type QtyInt} from '../core/fixed-point.js';
 import type {CanonicalContract,Quote,Venue} from '../core/types.js';
 import type {LiveTransport,BatchPlacementResult} from '../oms/live-manager.js';
-import {array,object,string,decimal,HttpError,errorDetails,sleepMs,type RequestPriority} from './common.js';
+import {array,object,string,decimal,HttpError,errorDetails,readContext,sleepMs,type RequestPriority} from './common.js';
 import {KalshiExecutor,isKalshiPostOnlyCross} from './kalshi/executor.js';
 import {KalshiCreateSkipped,type CreateSkipReason} from './kalshi/create-guard.js';
 import type {KalshiClient} from './kalshi/client.js';
@@ -80,7 +80,8 @@ export async function createLiveTransport(k:KalshiClient|undefined,p:PolyClient|
       rotating=true;
       try{
         // Call only after OMS reconciliation and no local orders. Verify authoritative orders again before retiring IDs.
-        if((await openOrders()).length)throw new Error('group rollover has open exchange orders');
+        const orders=(await Promise.all(enabledVenues.map(venue=>readContext({venue,operation:'account'},()=>venue==='kalshi'?kalshiOpenOrders(k!,'emergency',marketScope):polyOpenOrders(p!,'emergency',undefined,marketScope))))).flat();
+        if(orders.length)throw new Error('group rollover has open exchange orders');
         groups.clear();attempted.clear();groupWindowEnd=windowEndMs;
         await ensureGroups(contracts.filter(c=>c.windowEndMs===windowEndMs));
         if(halted||contracts.some(c=>c.venue==='kalshi'&&c.windowEndMs===windowEndMs&&(c.exchangeIndex===undefined||!groups.has(c.exchangeIndex))))throw new Error('Kalshi group rollover creation unconfirmed');

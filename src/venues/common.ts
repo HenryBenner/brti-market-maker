@@ -76,7 +76,6 @@ export const REST_READ_TIMEOUT_MS=5000;
  * waits, retries, response bodies and adapters that fail to honor AbortSignal. */
 export async function readContext<T>(context:ReadContext,fn:()=>Promise<T>):Promise<T>{
   try{
-    if(!['discovery','account','order-status'].includes(context.operation))return await fn();
     const signal=readDeadline.getStore()??AbortSignal.timeout(REST_READ_TIMEOUT_MS);
     signal.throwIfAborted();
     return await readDeadline.run(signal,()=>new Promise<T>((resolve,reject)=>{
@@ -116,6 +115,20 @@ export function transientReadError(e:unknown){
   if(!(e instanceof VenueReadError))return false;
   const d=errorDetails(e),root=e.cause;
   return [408,429,500,502,503,504].includes(Number(d.status))||['ETIMEDOUT','ECONNRESET','ECONNREFUSED','EAI_AGAIN','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_SOCKET'].includes(String(d.code))||(root instanceof Error&&['TimeoutError','AbortError'].includes(root.name));
+}
+/** Only use at known non-order, read-only polling boundaries. An explicit HTTP
+ * status takes precedence over a nested timeout or network cause. */
+export function transientPollError(e:unknown){
+  if(e instanceof VenueReadError&&e.context.operation==='order-status')return false;
+  const d=errorDetails(e);
+  if(d.status!==undefined)return [408,429,500,502,503,504].includes(Number(d.status));
+  let cause=e;const seen=new Set<unknown>();
+  while(cause!==null&&cause!==undefined&&!seen.has(cause)&&seen.size<8){
+    seen.add(cause);const x=typeof cause==='object'?cause as {name?:unknown;code?:unknown;message?:unknown;cause?:unknown}:undefined;
+    if(['TimeoutError','AbortError'].includes(String(x?.name))||['ETIMEDOUT','ECONNRESET','ECONNREFUSED','EAI_AGAIN','ENETUNREACH','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_SOCKET'].includes(String(x?.code))||/\b(?:the operation was aborted due to timeout|fetch failed|socket hang up)\b/i.test(String(x?.message??cause)))return true;
+    cause=x?.cause;
+  }
+  return false;
 }
 export function rateLimitDelay(headers:Headers,now=Date.now()):number|undefined{
   const retry=headers.get("Retry-After"),reset=headers.get("X-RateLimit-Reset");

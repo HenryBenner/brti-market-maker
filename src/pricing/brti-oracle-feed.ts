@@ -1,5 +1,7 @@
 import {wsReceipt} from '../core/action-latency.js';
-import { object,string,decimal,array,nativeSocket,socketJson,type SocketFactory } from "../venues/common.js";
+import { object,string,decimal,array,nativeSocket,socketJson,errorDetails,redactDiagnosticText,type SocketFactory } from "../venues/common.js";
+import {classifyWsClose,classifyWsError,type WsDisconnect} from '../venues/ws-disconnect.js';
+import {privateSocketReason} from '../venues/private-schema.js';
 import type { SpotAsset } from "./aggressor-flow.js";
 import type { KalshiAuth } from "../venues/kalshi/auth.js";
 export interface BrtiTick { atMs:number; receivedMs:number; value:number; hz:1|5; trailingAverage?:number; aligned?:{startMs:number;endMs:number;count:number;average:number} }
@@ -20,11 +22,23 @@ export function parseBrti(raw:unknown,receivedMs=Date.now()):BrtiTick|undefined{
   }
   return result;
 }
-export function openBrti(auth:KalshiAuth,onTick:(tick:BrtiTick,raw:unknown)=>void,onDisconnect:(reason:string)=>void,factory:SocketFactory=nativeSocket){
+type FeedDisconnect=(reason:string,detail:WsDisconnect)=>void;
+function feedSocketEvents(ws:WebSocket,label:string,disconnected:FeedDisconnect){
+  // Preserve close codes/auth details and avoid an error+close double retry.
+  // An auth close after a transport error must still reach the runtime.
+  ws.addEventListener("close",e=>{const detail=classifyWsClose(e),reason=(e as CloseEvent).reason;disconnected(label+" disconnected"+(reason?": "+redactDiagnosticText(reason):""),detail);});
+  ws.addEventListener("error",e=>{const reason=label+" socket error"+privateSocketReason(e);disconnected(reason,classifyWsError(reason));});
+}
+function subscriptionError(f:Record<string,unknown>,fallback:string){
+  const nested=f.error&&typeof f.error==='object'?f.error as Record<string,unknown>:f.msg&&typeof f.msg==='object'?f.msg as Record<string,unknown>:{};
+  const hint=[f.code,f.message,typeof f.error==='string'?f.error:undefined,nested.code,nested.message].filter(v=>typeof v==='string'||typeof v==='number').join(' ');
+  return new Error(fallback+(hint?": "+redactDiagnosticText(hint):""));
+}
+export function openBrti(auth:KalshiAuth,onTick:(tick:BrtiTick,raw:unknown)=>void,onDisconnect:FeedDisconnect,factory:SocketFactory=nativeSocket){
   const url="wss://external-feeds.kalshi.com/trade-api/v2/external-feeds",ws=factory(url,auth.headers("GET",new URL(url).pathname));
   ws.addEventListener("open",()=>{for(const [i,channel] of ["cfbenchmarks_value","cfbenchmarks_value_5hz"].entries())ws.send(JSON.stringify({id:i+1,cmd:"subscribe",params:{channels:[channel],index_ids:["BRTI"]}}));});
-  ws.addEventListener("message",wsReceipt<MessageEvent>("brti",e=>{try{const f=socketJson(e.data);if(f.type==="error")throw new Error("BRTI subscription failure");const tick=parseBrti(f);if(tick)onTick(tick,f);}catch{onDisconnect("BRTI parse error");ws.close();}}));
-  ws.addEventListener("close",()=>onDisconnect("BRTI disconnected"));ws.addEventListener("error",()=>onDisconnect("BRTI socket error"));return ws;
+  ws.addEventListener("message",wsReceipt<MessageEvent>("brti",e=>{try{const f=socketJson(e.data);if(f.type==="error")throw subscriptionError(f,"BRTI subscription failure");const tick=parseBrti(f);if(tick)onTick(tick,f);}catch(e){onDisconnect("BRTI parse error: "+errorDetails(e).message,{kind:'fatal'});ws.close();}}));
+  feedSocketEvents(ws,"BRTI",onDisconnect);return ws;
 }
 export type SpotSource="coinbase"|"kraken"|"binance";
 export interface SpotTick { source:SpotSource; atMs:number; bid:number; ask:number; bidQty:number; askQty:number; signedFlow:number; depleted:boolean }
@@ -55,6 +69,11 @@ export class OracleState{
       brti1SourceAgeMs:age(this.lastSecondMs),brti1ReceivedAgeMs:age(this.lastSecondReceivedMs),
       coinbaseL2AgeMs:age(this.spots.get("coinbase")?.atMs),krakenL2AgeMs:age(this.spots.get("kraken")?.atMs),
       volatilitySamples:this.returns.length,volatilitySamplesRequired:20};
+  }
+  /** Same transport freshness conditions used by snapshot(), without model warmup. */
+  feedsFresh(now:number){
+    const d=this.diagnostics(now);
+    return [d.brti5SourceAgeMs,d.brti5ReceivedAgeMs,d.brti1SourceAgeMs,d.coinbaseL2AgeMs,d.krakenL2AgeMs].every(age=>age!==null&&age<=d.maxAgeMs);
   }
   snapshot(now:number,endMs:number,beta=0.5){
     this.prune(now);
@@ -90,7 +109,7 @@ export class SpotBook{
     this.previous=tick;return tick;
   }
 }
-export function openSpotStreams(onTick:(tick:SpotTick,raw:unknown)=>void,onDisconnect:(reason:string)=>void,asset:SpotAsset="BTC",factory:SocketFactory=nativeSocket):WebSocket[]{
+export function openSpotStreams(onTick:(tick:SpotTick,raw:unknown)=>void,onDisconnect:FeedDisconnect,asset:SpotAsset="BTC",factory:SocketFactory=nativeSocket):WebSocket[]{
   const specs=[
     {source:"coinbase" as const,url:"wss://advanced-trade-ws.coinbase.com",subscribe:{type:"subscribe",product_ids:[asset+"-USD"],channel:"level2"}},
     {source:"kraken" as const,url:"wss://ws.kraken.com/v2",subscribe:{method:"subscribe",params:{channel:"book",symbol:[asset+"/USD"],depth:10}}}
@@ -99,13 +118,13 @@ export function openSpotStreams(onTick:(tick:SpotTick,raw:unknown)=>void,onDisco
     const ws=factory(spec.url,{}),book=new SpotBook(spec.source);
     ws.addEventListener("open",()=>{if(spec.subscribe)ws.send(JSON.stringify(spec.subscribe));});
     ws.addEventListener("message",wsReceipt<MessageEvent>(spec.source+"_l2",e=>{try{
-      const f=socketJson(e.data),now=Date.now();if(f.success===false||f.type==="error")throw new Error("spot subscription failure");
+      const f=socketJson(e.data),now=Date.now();if(f.success===false||f.type==="error")throw subscriptionError(f,"spot subscription failure");
       if(spec.source==="coinbase"&&f.channel==="l2_data"){
         for(const event of array(f.events)){const ev=object(event);const rows=array(ev.updates).map(r=>{const x=object(r);return {side:x.side==="bid"?"bid" as const:"ask" as const,price:Number(x.price_level),qty:Number(x.new_quantity)};});const t=book.update(rows,now,ev.type==="snapshot");if(t)onTick(t,f);}
       }else if(spec.source==="kraken"&&f.channel==="book"){
         for(const event of array(f.data)){const ev=object(event);const rows=(["bids","asks"] as const).flatMap(k=>array(ev[k]??[]).map(r=>{const x=object(r);return {side:k==="bids"?"bid" as const:"ask" as const,price:Number(x.price),qty:Number(x.qty)};}));const t=book.update(rows,now,f.type==="snapshot");if(t)onTick(t,f);}
       }
-    }catch{onDisconnect(spec.source+" spot frame error");ws.close();}}));
-    ws.addEventListener("error",()=>onDisconnect(spec.source+" spot error"));ws.addEventListener("close",()=>onDisconnect(spec.source+" spot disconnected"));return ws;
+    }catch(e){onDisconnect(spec.source+" spot frame error: "+errorDetails(e).message,{kind:'fatal'});ws.close();}}));
+    feedSocketEvents(ws,spec.source+" spot",onDisconnect);return ws;
   });
 }
