@@ -25,11 +25,14 @@ export function reservationPrice(p:number,qNet:QtyInt,clip:QtyInt,gamma:number,t
   const skew=(qNet/clip)*gamma*varianceOverHorizon;
   return skew===0?anchor:sigmoid(logit(anchor)-skew);
 }
-export function quoteCenters(p:number,qNet:QtyInt,clip:QtyInt,gamma:number,tauEff:number,halfSpreadInt:number,freeRatio:number,localNet:QtyInt,kVolInt=100,toxBufferInt=0,horizon=30):{bid:PriceInt;ask:PriceInt}{
+export function quoteGeometry(p:number,qNet:QtyInt,clip:QtyInt,gamma:number,tauEff:number,halfSpreadInt:number,freeRatio:number,localNet:QtyInt,kVolInt=100,toxBufferInt=0,horizon=30){
   const center=reservationPrice(p,qNet,clip,gamma,tauEff,horizon);
   if(![kVolInt,toxBufferInt,halfSpreadInt].every(n=>Number.isFinite(n)&&n>=0))throw new Error("invalid spread configuration");
   const half=Math.ceil(halfSpreadInt+kVolInt*Math.sqrt(binaryVariance(p,tauEff,horizon))+toxBufferInt);
   // Preference stays within 0.10-0.20 cents and shifts toward reducing local exposure.
   const preference=freeRatio<.4?Math.sign(localNet)*Math.min(20,Math.max(10,Math.ceil((.4-freeRatio)*50))):0;
-  return {bid:price(Math.max(1,Math.min(9999,Math.floor(center*10_000-half-preference)))),ask:price(Math.max(1,Math.min(9999,Math.ceil(center*10_000+half-preference))))};
+  return {center,half,preference,bid:price(Math.max(1,Math.min(9999,Math.floor(center*10_000-half-preference)))),ask:price(Math.max(1,Math.min(9999,Math.ceil(center*10_000+half-preference))))};
+}
+export function quoteCenters(...args:Parameters<typeof quoteGeometry>):{bid:PriceInt;ask:PriceInt}{
+  const {bid,ask}=quoteGeometry(...args);return {bid,ask};
 }

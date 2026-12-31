@@ -20,7 +20,7 @@ import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {object,string} from "../venues/common.js";
 import {openBrti,openSpotStreams,OracleState,type BrtiTick,type SpotTick} from "../pricing/brti-oracle-feed.js";
 import {aggressorSources,openAggressorStreams,type SpotTrade} from "../pricing/aggressor-flow.js";
-import {digitalFair} from "../pricing/twap-digital-model.js";
+import {digitalQuoteMark} from '../pricing/binary-volatility.js';
 import {ToxicityGuard,FlowZScore} from "../risk/toxicity-guard.js";
 import {RollingUsdOfi} from '../risk/usd-ofi.js';
 import {CapitalAllocator} from "../risk/capital-allocator.js";
@@ -127,7 +127,7 @@ export class PaperEngine{
   private readonly strategy:IQuotingStrategy;private fillCount=0;private quoteCount=0;
   private readonly motion?:QuoteMotion;
   private readonly usdOfi:RollingUsdOfi;
-  private fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();private fairAtMs?:number;
+  private fair=new Map<string,{probability:number;varianceSeconds:number;sigmaBinCents?:number;pricing?:PricingTelemetry}>();private fairAtMs?:number;
   private started=false;
   constructor(private readonly profile:MarketProfile,private readonly contracts:CanonicalContract[],private readonly ledger:Ledger,private readonly settings:PaperSettings=paperSettings('replay',{})!){
     this.sim=new MicrostructureReplay(settings.cancelLatencyMs,settings.placeLatencyMs,settings.fillModel,settings);
@@ -161,12 +161,13 @@ export class PaperEngine{
     if(this.started)this.guard.watchdog(now,required);
     const byClose=new Map<number,CanonicalContract[]>();
     for(const c of this.contracts){if(c.windowEndMs<=now||c.windowStartMs>now)continue;const g=byClose.get(c.windowEndMs)??[];g.push(c);byClose.set(c.windowEndMs,g);}
-    const fair=new Map<string,{probability:number;varianceSeconds:number;pricing?:PricingTelemetry}>();
+    const fair=new Map<string,{probability:number;varianceSeconds:number;sigmaBinCents?:number;pricing?:PricingTelemetry}>();
     for(const [end,cs] of byClose){try{
       const s=this.oracle.snapshot(now,end),tau=(end-now)/1000;
       const input={...s,tau,df:this.profile.quantileDf};
-      if(cs[0].kind==="UP_DOWN"){for(const c of cs){const d=digitalFair({...input,strike:Number(c.strike),tieToYes:c.tieToYes});fair.set(c.id,{probability:d.fair,varianceSeconds:d.varianceSeconds});}}
-      else for(const [id,f] of structuralSurface(cs,input,this.books,now,this.profile.maxFeedAgeMs))fair.set(id,f);
+      const dynamic=this.profile.strategy?.dynamicBinaryQuoting?.enabled===true;
+      if(cs[0].kind==="UP_DOWN"){for(const c of cs)fair.set(c.id,digitalQuoteMark({...input,strike:Number(c.strike),tieToYes:c.tieToYes},dynamic));}
+      else for(const [id,f] of structuralSurface(cs,input,this.books,now,this.profile.maxFeedAgeMs,dynamic))fair.set(id,f);
       for(const c of cs){const f=fair.get(c.id);if(f)f.pricing={sigma1s:input.sigma1s,brtiPrice:input.spot,strike:Number(c.strike),tauEff:f.varianceSeconds,modelDf:input.df};}
     }catch{if(this.started)this.guard.halt("pricing feed or window invalid");}}
     if(fair.size){this.started=true;this.fair=fair;this.fairAtMs=now;}

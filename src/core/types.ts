@@ -11,7 +11,12 @@ export interface CanonicalContract {
 }
 export interface Level { price: PriceInt; qty: QtyInt }
 export interface BookSnapshot { venue: Venue; marketId: string; atMs: number; sequence?: number; bids: Level[]; asks: Level[] }
-export interface Quote { contract: CanonicalContract; side: Side; price: PriceInt; qty: QtyInt; clientId: string }
+export interface BinaryQuoteTelemetry {
+  sigmaBinCents:number;skewCents:number;volAddCents:number;errAddCents:number;rollingCreateErrRate:number;
+  fairMidCents:number;reservationMidCents:number;staticHalfSpreadCents:number;effectiveHalfSpreadCents:number;
+  baselineReservationMidCents:number;effectiveReservationMidCents:number;appliedSkewCents:number;
+}
+export interface Quote { contract: CanonicalContract; side: Side; price: PriceInt; qty: QtyInt; clientId: string; binaryDefense?:BinaryQuoteTelemetry }
 export type OrderStatus = "PENDING" | "RESTING" | "PARTIAL" | "CANCEL_PENDING" | "FILLED" | "CANCELED" | "REJECTED" | "EXPIRED";
 export interface OrderState extends Quote { venueOrderId?: string; status: OrderStatus; filled: QtyInt; remaining: QtyInt; createdMs?:number; updatedMs: number }
 export interface FillEvent { venue: Venue; marketId: string; orderId: string; fillId: string; side: Side; price: PriceInt; qty: QtyInt; fee: MoneyInt; atMs: number; maker?:boolean; venueFillTsMs?:number; localRecvTsMs?:number }

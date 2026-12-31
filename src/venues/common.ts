@@ -2,7 +2,7 @@ import { createPrivateKey,sign,type KeyObject } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {Agent} from 'undici';
-import {actionClock,actionLatency,actionTrigger,restAction,type LatencyObserver,type RestActionLatency,type CreateActionTiming} from '../core/action-latency.js';
+import {actionClock,actionLatency,actionTrigger,restAction,kalshiCreateOutcomes,type CreateOutcome,type LatencyObserver,type RestActionLatency,type CreateActionTiming} from '../core/action-latency.js';
 /** A single persistent pool per origin, shared by both venue clients. */
 export const restDispatcher=new Agent({keepAliveTimeout:30_000,keepAliveMaxTimeout:60_000,connections:10,pipelining:1});
 export function edKey(secret: string): KeyObject {
@@ -152,12 +152,14 @@ export async function requestJson(fetcher:typeof fetch,url:string,method:string,
   const options:RequestInit&{dispatcher:Agent}={method,headers:{"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body),signal:method==="GET"?(readDeadline.getStore()??AbortSignal.timeout(8000)):AbortSignal.timeout(8000),dispatcher:restDispatcher};
   const path=new URL(url).pathname;
   const action=telemetry?restAction(path,method):undefined,trigger=action?actionTrigger():undefined;
+  const kalshiCreate=action==='create'&&telemetry?.venue==='kalshi';
+  const failedOutcomes=()=>kalshiCreate?kalshiCreateOutcomes(path,body,undefined,false):undefined;
   let result:Response;
   // Proven local skips occur outside the HTTP try/catch and generate no HTTP attempt.
   beforeDispatch?.();
   const sent=actionClock();
-  try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null,redactDiagnosticText(errorDetails(e).message),telemetry.createTiming));throw e;}
-  const ack=actionClock(),observe=(err='')=>{if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status,err,telemetry.createTiming));};
+  try{result=await fetcher(url,options);}catch(e){if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,null,null,redactDiagnosticText(errorDetails(e).message),telemetry.createTiming,failedOutcomes()));throw e;}
+  const ack=actionClock(),observe=(err='',outcomes:CreateOutcome[]|undefined=failedOutcomes())=>{if(action&&telemetry)telemetry.observe(actionLatency(telemetry.venue,action,path,method,body,trigger,sent,ack,result.status,err,telemetry.createTiming,outcomes));};
   if(!result.ok||(path==='/trade-api/v2/exchange/status'&&result.status!==200)||(method==='POST'&&path==='/trade-api/v2/portfolio/events/orders/batched'&&result.status!==201)){
     let code:string|undefined,details:string|undefined,message:string|undefined,simpleError=false,rawText='';
     try{rawText=await result.text();const raw=object(JSON.parse(rawText)),e=raw.error&&typeof raw.error==='object'?object(raw.error):raw;const errorFields=new Set(['status','statusCode','code','message','details','error']),plain=(x:Record<string,unknown>,outer=false)=>Object.entries(x).every(([k,v])=>errorFields.has(k)&&(v==null||typeof v==='string'||typeof v==='number'&&(!['status','statusCode'].includes(k)||v===result.status)||outer&&k==='error'&&v===e));simpleError=plain(raw,true)&&plain(e);if(typeof e.code==='string')code=e.code;if(typeof e.message==='string')message=e.message;else if(typeof e.error==='string')message=e.error;if(typeof e.details==='string')details=e.details;}catch{/* status alone is authoritative */}
@@ -166,9 +168,10 @@ export async function requestJson(fetcher:typeof fetch,url:string,method:string,
     observe(redactDiagnosticText(code!==undefined||details!==undefined||message!==undefined?JSON.stringify({code,message,details}):rawText||('HTTP '+result.status+' (empty/unavailable error body)')));
     throw new HttpError(result.status,method,new URL(url).pathname,rateLimitDelay(result.headers),code,details,message,simpleError);
   }
-  let diagnostic='';
+  let diagnostic='',outcomes=failedOutcomes();
   try{
     const text=await result.text(),raw=text?JSON.parse(text):null;
+    if(kalshiCreate)outcomes=kalshiCreateOutcomes(path,body,raw,true);
     // Kalshi batch creates may return 201 with individual rejected rows. Retain
     // their error codes/details as well, without mislabeling the HTTP status.
     if(action==='create'&&telemetry?.venue==='kalshi'&&path.endsWith('/batched')&&raw&&Array.isArray(raw.orders)){
@@ -182,7 +185,7 @@ export async function requestJson(fetcher:typeof fetch,url:string,method:string,
     }
     return raw;
   }catch(e){diagnostic=redactDiagnosticText('response body read/parse failed: '+(e instanceof SyntaxError?'invalid JSON':errorDetails(e).message));throw e;}
-  finally{observe(diagnostic);}
+  finally{observe(diagnostic,outcomes);}
 }
 export function object(v:unknown):Record<string,unknown>{if(!v||typeof v!=="object"||Array.isArray(v))throw new Error("expected object");return v as Record<string,unknown>;}
 export function string(v:unknown):string{if(typeof v!=="string"||!v)throw new Error("expected string");return v;}

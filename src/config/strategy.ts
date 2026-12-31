@@ -1,7 +1,11 @@
 import {parseQty,type QtyInt} from '../core/fixed-point.js';
 import type {Venue} from '../core/types.js';
 
+export interface DynamicBinarySettings{
+  enabled:boolean;riskAversionGamma:number;volSpreadCoeff:number;errRateThreshold:number;errRateMaxAddCents:number;maxSkewCents:number;
+}
 export interface StrategySettings{
+  dynamicBinaryQuoting?:DynamicBinarySettings;
   fairMidBlendAlpha:number;maxNetPosition:QtyInt;inventorySkewStart:QtyInt;inventoryWidenInt:number;
   maxQuoteAgeMs:number;cancelMidMoveTicks:number;crossVenueCancelTicks:number;spotCancelMoveBps:number;
   softQuoteTtlMs:number;crossVenueFillPullMs:number;postMoveCooldownMs:number;postMoveBps:number;postMoveWindowMs:number;
@@ -21,7 +25,14 @@ export function strategySettings(env:NodeJS.ProcessEnv=process.env):StrategySett
   const maxQuoteAgeMs=number('MAX_QUOTE_AGE_MS',750,1,86400000,true);
   const expiryPauseMinProb=number('EXPIRY_PAUSE_MIN_PROB',.25,0,1),expiryPauseMaxProb=number('EXPIRY_PAUSE_MAX_PROB',.75,0,1);
   if(expiryPauseMinProb&&expiryPauseMaxProb&&expiryPauseMinProb>=expiryPauseMaxProb)throw new Error('expiry pause probability bounds must be increasing');
-  return {fairMidBlendAlpha:number('FAIR_MID_BLEND_ALPHA',0,0,1),maxNetPosition:quantity('MAX_NET_POSITION_CONTRACTS','3'),
+  const dynamicFlag=env.ENABLE_DYNAMIC_BINARY_QUOTING??'false';
+  if(!/^(true|false)$/i.test(dynamicFlag))throw new Error('invalid ENABLE_DYNAMIC_BINARY_QUOTING');
+  const dynamicBinaryQuoting:DynamicBinarySettings={
+    enabled:dynamicFlag.toLowerCase()==='true',riskAversionGamma:number('AS_RISK_AVERSION_GAMMA',.5,0,1_000_000),
+    volSpreadCoeff:number('AS_VOL_SPREAD_COEFF',1,0,10000),errRateThreshold:number('AS_ERR_RATE_THRESHOLD',.05,0,1),
+    errRateMaxAddCents:number('AS_ERR_RATE_MAX_ADD_CENTS',2,0,99),maxSkewCents:number('MAX_SKEW_TICKS',3,0,99)
+  };
+  return {dynamicBinaryQuoting,fairMidBlendAlpha:number('FAIR_MID_BLEND_ALPHA',0,0,1),maxNetPosition:quantity('MAX_NET_POSITION_CONTRACTS','3'),
     inventorySkewStart:quantity('INVENTORY_SKEW_START_CONTRACTS','2'),inventoryWidenInt:number('INVENTORY_ACCUMULATING_WIDEN_INT',200,0,10000,true),
     maxQuoteAgeMs,cancelMidMoveTicks:number('CANCEL_MID_MOVE_TICKS',1,1,10000,true),
     crossVenueCancelTicks:number('CROSS_VENUE_CANCEL_TICKS',2,1,10000,true),spotCancelMoveBps:number('SPOT_CANCEL_MOVE_BPS',2,0.01,10000),

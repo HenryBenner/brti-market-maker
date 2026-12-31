@@ -1,7 +1,8 @@
 import {randomUUID} from "node:crypto";
 import {price,qty,snap} from "../core/fixed-point.js";
-import {assertNonCrossing,type Quote,type Side,type CanonicalContract} from "../core/types.js";
-import {binaryVariance,quoteCenters} from "../risk/inventory-skew.js";
+import {assertNonCrossing,type BinaryQuoteTelemetry,type Quote,type Side,type CanonicalContract} from "../core/types.js";
+import {binaryVariance,quoteGeometry} from "../risk/inventory-skew.js";
+import {binaryQuoteDefense} from '../risk/binary-quote-defense.js';
 import {polyMaintenance} from "../venues/polymarket-us/executor.js";
 import {marketKey,type IQuotingStrategy,type QuoteContext} from "./interface.js";
 import {logThrottled} from "../core/logger.js";
@@ -21,7 +22,27 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
   const net=ctx.netYes.get(c.id)??qty(0),localNet=ctx.venueYes.get(market)??qty(0);
   const settings=ctx.profile.strategy,anchor=blendFair(fair.probability,bookMid(book),settings?.fairMidBlendAlpha??1);
   const halfSpread=minHalfSpread(c,anchor,ctx.profile.minHalfSpreadInt,settings);
-  const centers=quoteCenters(anchor,net,qty(Math.min(ctx.profile.clipMin,settings?.maxNetPosition??ctx.profile.clipMin)),ctx.profile.inventoryGamma,fair.varianceSeconds,halfSpread,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
+  const centers=quoteGeometry(anchor,net,qty(Math.min(ctx.profile.clipMin,settings?.maxNetPosition??ctx.profile.clipMin)),ctx.profile.inventoryGamma,fair.varianceSeconds,halfSpread,ctx.freeRatio.get(c.venue)??0,localNet,ctx.profile.kVolInt?.[c.venue],ctx.profile.toxBufferInt?.[c.venue],ctx.profile.offloadHorizonSeconds);
+  // The original reservation (log-odds inventory + scarcity preference) and
+  // full half-spread (floor + legacy vol + toxicity) remain intact. The new
+  // capped AS component adds only within remaining skew headroom; never
+  // weaken a legacy reservation that is already beyond the configured cap.
+  let defense:BinaryQuoteTelemetry|undefined,dynamicBid=0,dynamicAsk=0,extraHalfInt=0;
+  const dynamic=settings?.dynamicBinaryQuoting;
+  if(dynamic?.enabled){
+    const d=binaryQuoteDefense(anchor*100,net/100,fair.sigmaBinCents??0,centers.half/100,ctx.rollingCreateErrRate??0,dynamic);
+    extraHalfInt=Math.ceil((d.volAddCents+d.errAddCents)*100);
+    const baselineReservationMidCents=(centers.center*10000-centers.preference)/100;
+    const direction=Math.sign(d.skewCents);
+    const priorSkew=Math.max(0,direction*(d.fairMidCents-baselineReservationMidCents));
+    const appliedSkewCents=(direction*Math.min(Math.abs(d.skewCents),Math.max(0,dynamic.maxSkewCents-priorSkew)))||0;
+    const effectiveReservationMidCents=baselineReservationMidCents-appliedSkewCents;
+    const effectiveHalfInt=centers.half+extraHalfInt;
+    defense={...d,baselineReservationMidCents,effectiveReservationMidCents,appliedSkewCents,effectiveHalfSpreadCents:effectiveHalfInt/100};
+    dynamicBid=Math.floor(centers.center*10000-effectiveHalfInt-centers.preference-appliedSkewCents*100);
+    dynamicAsk=Math.ceil(centers.center*10000+effectiveHalfInt-centers.preference-appliedSkewCents*100);
+    ctx.binaryDiagnostics?.set(market,defense);
+  }
   const toxicSide=usdOfiAdverseSide(ctx.usdOfiSigned??0,settings?.aggressorOfiWidenUsd??0);
   const results:Quote[]=[];
   for(const side of ["BID","ASK"] as const){
@@ -31,17 +52,29 @@ export function quoteContract(c:CanonicalContract,ctx:QuoteContext):Quote[]{
     // Flow never shifts the anchor, raises order size or improves the opposite quote.
     const ofiWiden=settings&&toxicSide&&(side===toxicSide||c.kind==='RANGE')?settings.aggressorOfiWidenTicks*tickSize(c,centers[side==='BID'?'bid':'ask']):0;
     const widen=inventoryWiden+ofiWiden;
-    const raw=side==="BID"?Math.min(centers.bid-widen,book.asks[0].price-1):Math.max(centers.ask+widen,book.bids[0].price+1);
+    const staticCenter=side==='BID'?centers.bid:centers.ask;
+    let sideCenter=defense?(side==='BID'?dynamicBid:dynamicAsk):staticCenter;
+    // If local and matched-market exposure have opposite signs, the AS
+    // shift must never improve a quote that accumulates venue-local risk.
+    if(defense&&(direction*net>0||direction*localNet>0))sideCenter=side==='BID'?Math.min(sideCenter,staticCenter-extraHalfInt):Math.max(sideCenter,staticCenter+extraHalfInt);
+    let raw=side==="BID"?Math.min(sideCenter-widen,book.asks[0].price-1):Math.max(sideCenter+widen,book.bids[0].price+1);
+    if(defense){
+      // Inward clamping (a too-low BID raised to 1c, or too-high ASK
+      // lowered to 99c) would erase the spread floor. Suppress those sides.
+      if(side==='BID'&&raw<100||side==='ASK'&&raw>9900)continue;
+      raw=side==='BID'?Math.min(raw,9900):Math.max(raw,100);
+    }
     if(raw<=0||raw>=10_000)continue;
     try{
       const p=snap(price(raw),c.ticks,side);
+      if(defense&&(p<100||p>9900))continue;
       const free=Math.max(0,Math.min(1,ctx.freeRatio.get(c.venue)??0)),variance=binaryVariance(fair.probability,fair.varianceSeconds,ctx.profile.offloadHorizonSeconds);
       const riskIncreasing=direction*net>0;
       const scale=Math.max(0,Math.min(1,free*2*(1-4*variance)*(riskIncreasing?1/(1+Math.abs(net)/ctx.profile.clipMin):1)));
       const target=ctx.profile.clipMin+(ctx.profile.clipMax-ctx.profile.clipMin)*scale;
       const clip=qty(Math.max(Math.ceil(ctx.profile.clipMin/c.minimumQty),Math.floor(target/c.minimumQty))*c.minimumQty);
       if(clip<c.minimumQty||clip>ctx.profile.clipMax)continue;
-      const q={contract:c,side,price:p,qty:clip,clientId:randomUUID()};
+      const q={contract:c,side,price:p,qty:clip,clientId:randomUUID(),...(defense?{binaryDefense:defense}:{})};
       if(!settings){results.push(q);continue;}
       const room=inventoryRoom(q,ctx.netYes,ctx.venueYes,[],settings.maxNetPosition);
       const peers=Math.max(1,new Set(ctx.contracts.filter(x=>x.id===c.id).map(x=>x.venue)).size);

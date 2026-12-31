@@ -1,4 +1,5 @@
 import {digitalFair,rangeFair,studentTCdf,type DigitalInput} from "../pricing/twap-digital-model.js";
+import {binarySigmaCents} from '../pricing/binary-volatility.js';
 import type {BookSnapshot,CanonicalContract,Quote} from "../core/types.js";
 import {assertNonCrossing} from "../core/types.js";
 import {quoteContract} from "./cross-venue-mm.js";
@@ -25,13 +26,20 @@ export function fitSurface(contracts:readonly CanonicalContract[],input:Omit<Dig
   for(const vol of [.6,.8,1,1.25,1.6,2])for(const skew of [-.4,-.2,0,.2,.4]){const loss=observations.reduce((n,{c,mid})=>n+(p(c,vol,skew)-mid)**2,0)/observations.length+.0001*(Math.log(vol)**2+skew**2);if(loss<best.loss)best={vol,skew,loss};}
   return { ...best,probability:(c:CanonicalContract)=>p(c,best.vol,best.skew)};
 }
-export function structuralSurface(contracts:readonly CanonicalContract[],input:Omit<DigitalInput,"strike"|"tieToYes">,books?:ReadonlyMap<string,BookSnapshot>,now=0,maxAge=1500){
-  const result=new Map<string,{probability:number;varianceSeconds:number}>();
+export function structuralSurface(contracts:readonly CanonicalContract[],input:Omit<DigitalInput,"strike"|"tieToYes">,books?:ReadonlyMap<string,BookSnapshot>,now=0,maxAge=1500,dynamic=false){
+  const result=new Map<string,{probability:number;varianceSeconds:number;sigmaBinCents?:number}>();
   const fit=books&&contracts.length?fitSurface(contracts,input,books,now,maxAge):undefined;
   for(const c of contracts){
     const digital={...input,strike:Number(c.strike),tieToYes:c.tieToYes};const d=digitalFair(digital);
     const probability=fit?fit.probability(c):c.kind==="RANGE"?rangeFair(digital,Number(c.upperStrike)):d.fair;
-    result.set(c.id,{probability,varianceSeconds:d.varianceSeconds});
+    // Differentiate the fitted surface holding its vol/skew parameters
+    // fixed, rather than refitting against unchanged book mids at S +/- eps.
+    const sensitivity=(x:DigitalInput)=>{
+      if(!fit)return c.kind==='RANGE'?rangeFair(x,Number(c.upperStrike)):digitalFair(x).fair;
+      const moved=digitalFair(x),lower=skewedTail(x.strike,moved.mean,moved.scale,x.df??5,fit.vol,fit.skew);
+      return c.kind==='RANGE'?Math.max(0,lower-skewedTail(Number(c.upperStrike),moved.mean,moved.scale,x.df??5,fit.vol,fit.skew)):lower;
+    };
+    result.set(c.id,{probability,varianceSeconds:d.varianceSeconds,...(dynamic?{sigmaBinCents:binarySigmaCents(digital,probability,sensitivity)}:{})});
   }
   const unique=[...new Map(contracts.map(c=>[c.id,c])).values()];
   const ladders=unique.filter(c=>c.kind==="ABOVE_BELOW").sort((a,b)=>Number(a.strike)-Number(b.strike));
