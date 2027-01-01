@@ -283,7 +283,7 @@ export async function runStreaming(live:boolean){
     pause:reason=>{liveReconciled=false;latestReady=false;desired=[];log('Venue WS recovery; pausing managed quotes',{venue,reason});void m.cancelAll('venue WS recovery: '+venue).catch(e=>onFatal(errorDetails(e).message));},
     halt:onFatal,report:log
   },reconnectSettings!.get(venue)!));
-  const runtimeState=(now:number):RuntimeQuoteState=>({stopping,managerHalted:m.halted,haltReason:m.reason,adverseSelectionCooldownUntil:m.adverseSelectionCooldownUntil,kalshiGroupBlockedUntil:groupWindow?.blocked(now)?groupWindow.windowEndMs:undefined,guardHalted:guard.isHalted,marketFailure,marketFailureReason,marketSequenceRecovery:marketRecovery.pending,feedFailure:feedRecovery.pending||!planner.oracle.feedsFresh(now),feedFailureReason:feedRecovery.pending?feedRecovery.reason:'stale constituent feeds',
+  const runtimeState=(now:number):RuntimeQuoteState=>({stopping,managerHalted:m.halted,haltReason:m.reason,ambiguousCreatePending:m.ambiguousCreatePending,adverseSelectionCooldownUntil:m.adverseSelectionCooldownUntil,kalshiGroupBlockedUntil:groupWindow?.blocked(now)?groupWindow.windowEndMs:undefined,guardHalted:guard.isHalted,marketFailure,marketFailureReason,marketSequenceRecovery:marketRecovery.pending,feedFailure:feedRecovery.pending||!planner.oracle.feedsFresh(now),feedFailureReason:feedRecovery.pending?feedRecovery.reason:'stale constituent feeds',
     privateReady:privateReady(),polyPrivateRecovery:recoveries.get('polymarket-us')?.pending,kalshiPrivateRecovery:recoveries.get('kalshi')?.pending,live,discoveryAgeMs:now-refresh.lastSuccessfulDiscoveryMs,accountAgeMs:now-refresh.lastSuccessfulAccountSyncMs,maintenance:!!maintenance?.paused||venues.includes('polymarket-us')&&polyMaintenance(now),kalshiMaintenance:maintenance?.paused,maintenanceRecovery:maintenance?.recovering,kalshiStatusUnknown:!!maintenance&&!maintenance.known});
   const canQuote=()=>runtimeQuoteBlocks(runtimeState(Date.now())).length===0;
   function readiness(now:number,state=runtimeState(now)){
@@ -298,7 +298,7 @@ export async function runStreaming(live:boolean){
     const now=Date.now();for(const recovery of recoveries.values())recovery.poll();feedRecovery.poll();
     const urgentDiscovery=[...recoveries.values()].some(r=>r.discoveryTicket()!==undefined)&&now-lastDiscoveryAttemptMs>=1000;
     if(discoveryRetry.due(now,urgentDiscovery))runDiscovery();
-    if(accountRetry.due(now))runReconciliation();
+    if(accountRetry.due(now,m.ambiguousCreatePending))runReconciliation();
     if(statusRetry.due(now))runMaintenance();
     refresh.poll(now,{stopping,halted:m.halted,live,maintenance:inMaintenance(),privateRecovery:recoveryPending(),inDiscovery,inReconcile});paper?.step({kind:'clock',atMs:now});fastCancel(now);
   }catch(e){onFatal(String(e));}},Math.min(50,quoteTtlMs(profile.strategy!)));
@@ -366,6 +366,7 @@ export async function runStreaming(live:boolean){
       const boundaries=[rolloverFrom,recoveryFrom,...privateFrom].filter((x):x is number=>x!==undefined),cleanFrom=boundaries.length?Math.max(...boundaries):undefined;
       const ok=await m.reconcile(c=>settlement(k,p,c),cleanFrom);
       if(m.lastReconcileReadError!==undefined&&!m.halted){retryPoll('Account reconciliation',accountRetry,m.lastReconcileReadError);return;}
+      if(!ok&&m.ambiguousCreatePending&&!m.halted){retryPoll('Kalshi ambiguous create reconciliation',accountRetry,new Error('awaiting authoritative create evidence'));return;}
       if(!ok)accountRetry.deferred(Date.now());
       if(ok&&!m.halted&&!startedPaused&&!inMaintenance()&&epoch===(maintenance?.generation??0)){refresh.accountSucceeded(Date.now());if(subscribed&&privateSubscribed()&&privateGen===privateEpoch&&marketGenAtStart===marketGen){
       if(groupWindow&&rolloverFrom!==undefined&&!m.submitting&&!m.registry.active.length&&!inDiscovery){
@@ -384,7 +385,7 @@ export async function runStreaming(live:boolean){
     if(e instanceof VenueReadError&&transientPollError(e))retryPoll('Account reconciliation',accountRetry,e);
     else if(!(maintenancePending()||recoveryPending())||!transientReadError(e))onFatal('settlement/account reconciliation failed: '+detail.message);
   }).finally(()=>{refresh.accountAttemptFinished(Date.now());inReconcile=false;});}
-  const status=setInterval(()=>log('Streaming status',{mode:live?'live':'paper',ready:latestReady&&canQuote(),halted:m.halted,reason:m.reason,markets:contracts.length,orders:m.registry.active.length,pnl:JSON.parse(stringify(ledger.summary())),defenseCooldowns:m.defenseCooldowns,enabledVenues:venues,kalshiCreateGuard:k?.createGuardDiagnostics,polyCreateGuard:p?.createGuardDiagnostics,dynamicBinaryQuoting:planner.binaryQuoteDiagnostics,...(risk?{sessionPnlMicros:String(m.sessionPnlMicros),sessionMaxLossMicros:String(risk.sessionMaxLossMicros)}:{}),...readiness(Date.now())}),15000);
+  const status=setInterval(()=>log('Streaming status',{mode:live?'live':'paper',ready:latestReady&&canQuote(),halted:m.halted,reason:m.reason,markets:contracts.length,orders:m.registry.active.length,pnl:JSON.parse(stringify(ledger.summary())),defenseCooldowns:m.defenseCooldowns,ambiguousCreateRecovery:m.ambiguousCreateRecovery,enabledVenues:venues,kalshiCreateGuard:k?.createGuardDiagnostics,polyCreateGuard:p?.createGuardDiagnostics,dynamicBinaryQuoting:planner.binaryQuoteDiagnostics,...(risk?{sessionPnlMicros:String(m.sessionPnlMicros),sessionMaxLossMicros:String(risk.sessionMaxLossMicros)}:{}),...readiness(Date.now())}),15000);
   log('Streaming runtime started',{mode,database:path,markets:contracts.length,enabledVenues:venues,capitalUsd:Number(cap)/1000000,paperBreakerMode:breakerMode,...(risk?{sessionMaxLossUsd:Number(risk.sessionMaxLossMicros)/1000000,liveMinClipContracts:profile.clipMin/100,liveMaxClipContracts:profile.clipMax/100,kalshiOrderGroupContractLimit:groupLimit}:{})});
   await new Promise<void>(resolve=>{let shutdown=false;const stop=()=>{if(shutdown)return;shutdown=true;stopping=true;stopWarmup();clearInterval(quoteWatchdog);clearInterval(tick);clearInterval(status);clearTimeout(marketRetry);void (async()=>{
     let authoritative:number|null=null;

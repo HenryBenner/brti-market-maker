@@ -7,7 +7,7 @@ import {CapitalAllocator} from '../risk/capital-allocator.js';
 import {marketKey} from '../strategy/interface.js';
 import {OrderRegistry} from './order-registry.js';
 import {scopedAccounts,type MarketScope} from '../venues/market-scope.js';
-import type {AccountSnapshot,OrderObservation,PositionRecoveryEvidence} from '../venues/account.js';
+import type {AccountSnapshot,OrderObservation,PositionRecoveryEvidence,KalshiCreateEvidence} from '../venues/account.js';
 import {errorDetails,readContext,transientReadError,transientPollError,VenueReadError,freshOrderStatusNotFound,isNotFound,sleepMs,type HttpError} from '../venues/common.js';
 import {isPolyDefiniteDelayCreate} from '../venues/polymarket-us/processing-delay.js';
 import {isKalshiPostOnlyCross} from '../venues/kalshi/executor.js';
@@ -35,6 +35,7 @@ export interface LiveTransport {
   rotateGroups?(contracts:readonly CanonicalContract[],windowEndMs:number):Promise<void>;
   readyForQuote?(q:Quote):boolean;
   trackedGroup?(id:string):boolean;
+  kalshiCreateEvidence?(orders:readonly OrderState[]):Promise<KalshiCreateEvidence>;
   reconcileCreate?(orders:readonly OrderState[]):Promise<ReadonlyMap<string,OrderObservation>>;
   openOrders?():Promise<OrderObservation[]>;
   place(q:Quote):Promise<string>;
@@ -51,6 +52,9 @@ export interface LiveTransport {
 }
 const isTerminal=(o:OrderState)=>['FILLED','CANCELED','REJECTED','EXPIRED'].includes(o.status);
 const slot=(q:Quote)=>marketKey(q.contract.venue,q.contract.marketId)+':'+q.side;
+// Repeated complete account/order/fill reads are required to infer absence.
+const CREATE_ABSENCE_AGE_MS=10_000,CREATE_ABSENCE_READ_GAP_MS=5000;
+const ambiguousCreateWrite=(e:unknown)=>transientPollError(e)||errorDetails(e).status===undefined&&/^(?:network (?:error|timeout)|timeout|socket timeout)$/i.test(errorDetails(e).message);
 const POSITION_READ_LAG_MS=5000; // Same bounded grace as fresh order-status 404s.
 const POSITION_RETRY_ATTEMPTS=2,POSITION_RETRY_WAIT_MS=1500;
 const EXPIRED_POSITION_GRACE_MS=600_000; // Bounded from the actual market close, never extended by a fill.
@@ -65,7 +69,7 @@ class PositionDiscrepancyError extends Error{
     super(diagnosticKey+', lastFillAgeMs='+lastFillAgeMs+(expiredAgeMs===undefined?'':', expiredAgeMs='+expiredAgeMs)+')');this.diagnosticKey=diagnosticKey;
   }
 }
-/** Dedicated-account OMS. Private executions are the only source of fill quantity/fee; REST confirms order state. */
+/** Dedicated-account OMS. Private executions normally source fills; ambiguous Kalshi creates can recover exact REST executions. */
 export class LiveManager{
   readonly registry:OrderRegistry;readonly capital:CapitalAllocator;
   readonly net=new Map<string,QtyInt>();readonly venueNet=new Map<string,QtyInt>();
@@ -96,6 +100,11 @@ export class LiveManager{
   private readonly sharedVenues=new Set<Venue>();
   private readonly scopedDiscrepancies=new Map<Venue,bigint>();
   private failure?:string;private busy=false;private armed=false;private lastDiscrepancy=0n;private cancellation?:Promise<unknown>;
+  private ambiguousCreate?:{startedAt:number;ids:Set<string>;markets:Set<string>;absentSince:Map<string,number>};
+  private readonly confirmedAbsentCreates=new Set<string>();
+  get ambiguousCreatePending(){return this.ambiguousCreate!==undefined;}
+  get ambiguousCreateRecovery(){const x=this.ambiguousCreate;return x?{venue:'kalshi',startedAt:x.startedAt,markets:[...x.markets],clientIds:[...x.ids]}:undefined;}
+  private awaitingCreateIdentity(venue:Venue,market:string){return venue==='kalshi'&&!!this.ambiguousCreate?.markets.has(market);}
   private readonly haltedReconcileErrors=new Set<string>();
   private reconcileReadError?:unknown;
   get lastReconcileReadError(){return this.reconcileReadError;}
@@ -105,7 +114,7 @@ export class LiveManager{
   get reason(){return this.failure;}
   get adverseSelectionCooldownUntil(){return this.cooldownUntil;}
   get sessionPnlMicros(){return this.ledger.netPnl()-this.sessionPnlBaseline-[...this.quarantineEquityLoss.values()].reduce((a,b)=>a+b,0n);}
-  private get quoteBlocked(){return this.halted||this.cooldownUntil!==undefined;}
+  private get quoteBlocked(){return this.halted||this.cooldownUntil!==undefined||this.ambiguousCreatePending;}
   get submitting(){return this.busy||this.placing.size>0;}
   get contracts(){return [...this.known.values()];}
   private inScope(venue:Venue,market:string){return (this.transport.enabledVenues??ALL_VENUES).includes(venue)&&(!this.transport.marketScope||this.transport.marketScope(venue,market));}
@@ -284,7 +293,7 @@ export class LiveManager{
     try{
       if(!this.acceptsPrivateMarket(f.venue,f.marketId,f.orderId))return;
       const o=this.registry.byExchange(f.venue,f.orderId);
-      if(!o){if(!this.placing.has(f.venue))throw new Error('unknown private execution');const k=this.key(f.venue,f.orderId),xs=this.bufferedFills.get(k)??[];if(xs.length>=100)throw new Error('private execution buffer overflow');xs.push(f);this.bufferedFills.set(k,xs);this.crossVenueFillPull(f);return;}
+      if(!o){if(!this.placing.has(f.venue)&&!this.awaitingCreateIdentity(f.venue,f.marketId))throw new Error('unknown private execution');const k=this.key(f.venue,f.orderId),xs=this.bufferedFills.get(k)??[];if(xs.length>=100)throw new Error('private execution buffer overflow');xs.push(f);this.bufferedFills.set(k,xs);this.crossVenueFillPull(f);return;}
       if(isTerminal(o)&&o.status!=='FILLED')throw new Error('execution arrived after terminal confirmation');
       if(!this.registry.applyFill(f))return;
       this.crossVenueFillPull(f);
@@ -305,12 +314,12 @@ export class LiveManager{
   onOrder(obs:OrderObservation){
     try{
       if(!this.acceptsPrivateMarket(obs.venue,obs.marketId,obs.id,obs.clientId))return;
-      if(obs.clientId&&this.locallyUnsent.has(obs.clientId))throw new Error('unexpected exchange observation for locally unsent create');
+      if(obs.clientId&&(this.locallyUnsent.has(obs.clientId)||this.confirmedAbsentCreates.has(obs.clientId)))throw new Error('unexpected exchange observation for locally unsent create');
       if(obs.venue==='polymarket-us'&&obs.executionType==='EXECUTION_TYPE_REPLACE')throw new Error('unexpected PolyUS replacement: modify disabled; retaining reservation');
       let o=this.registry.byExchange(obs.venue,obs.id);
       if(!o&&obs.clientId){const local=this.registry.get(obs.clientId);if(local&&local.contract.venue===obs.venue&&local.contract.marketId===obs.marketId){this.registry.acknowledge(local.clientId,obs.id,this.now());o=this.registry.get(local.clientId);}}
       const k=this.key(obs.venue,obs.id);
-      if(!o){if(this.placing.has(obs.venue)){if(this.unknownObs.size>100)throw new Error('private order buffer overflow');this.unknownObs.set(k,obs);return;}throw new Error('unexpected private order');}
+      if(!o){if(this.placing.has(obs.venue)||this.awaitingCreateIdentity(obs.venue,obs.marketId)){if(this.unknownObs.size>100)throw new Error('private order buffer overflow');this.unknownObs.set(k,obs);return;}throw new Error('unexpected private order');}
       if(obs.venue==='polymarket-us'&&obs.executionType==='EXECUTION_TYPE_REJECTED'&&obs.status!=='REJECTED'){
         this.report('PolyUS action rejected; original order state retained');
         // A rejected cancel/modify is not a terminal order rejection.
@@ -376,13 +385,14 @@ export class LiveManager{
       quotes.push(q);epochs.set(q.clientId,this.sideEpoch[q.side]);
     }
     if(!quotes.length)return;const venue=quotes[0].contract.venue;this.placing.add(venue);
+    let ambiguousWrite=false;
     try{
       let result:BatchPlacementResult;
-      if(this.transport.placeBatch&&quotes.length>1)result=await this.transport.placeBatch(venue,quotes);
+      if(this.transport.placeBatch&&quotes.length>1){try{result=await this.transport.placeBatch(venue,quotes);}catch(e){ambiguousWrite=ambiguousCreateWrite(e);throw e;}}
       else{
         const q=quotes[0];
         try{result={accepted:new Map([[q.clientId,await this.transport.place(q)]]),rejected:new Map()};}
-        catch(e){if(venue==='kalshi'&&e instanceof KalshiCreateSkipped)result={accepted:new Map(),rejected:new Map(),unsent:e.unsent};else if(venue==='polymarket-us'&&e instanceof PolyCreateSkipped&&e.orderCount===1)result={accepted:new Map(),rejected:new Map(),unsent:new Map([[q.clientId,'skipped_stale_dispatch']])};else if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else throw e;}
+        catch(e){if(venue==='kalshi'&&e instanceof KalshiCreateSkipped)result={accepted:new Map(),rejected:new Map(),unsent:e.unsent};else if(venue==='polymarket-us'&&e instanceof PolyCreateSkipped&&e.orderCount===1)result={accepted:new Map(),rejected:new Map(),unsent:new Map([[q.clientId,'skipped_stale_dispatch']])};else if(venue==='kalshi'&&isKalshiPostOnlyCross(e)||venue==='polymarket-us'&&isPolyDefiniteDelayCreate(e))result={accepted:new Map(),rejected:new Map([[q.clientId,e]])};else{ambiguousWrite=ambiguousCreateWrite(e);throw e;}}
       }
       const {accepted:ids,rejected,unsent=new Map<string,CreateSkipReason>(),failure}=result;
       const clients=new Set(quotes.map(q=>q.clientId));
@@ -394,12 +404,23 @@ export class LiveManager{
         const obs=this.unknownObs.get(k);this.unknownObs.delete(k);if(obs)this.onOrder(obs);}
       for(const q of quotes){const reason=unsent.get(q.clientId);if(reason)this.rejectUnsent(q,reason);}
       // Preserve accepted IDs before halting a partially ambiguous batch.
-      if(failure)throw failure.error;
+      if(failure){if(ambiguousCreateWrite(failure.error)){for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectCreate(q,e);}ambiguousWrite=true;}throw failure.error;}
       if([...this.bufferedFills.keys(),...this.unknownObs.keys()].some(x=>x.startsWith(venue+':')))throw new Error('unmatched exchange events during submission');
       for(const q of quotes){const e=rejected.get(q.clientId);if(e)this.rejectCreate(q,e);}
       await this.cancelMany(quotes.filter(q=>this.quoteBlocked||this.positionPaused(q)||this.fillCooling(q)||this.expiryBlocked(q)||this.fastInvalidated.has(q.clientId)||this.motionReason(this.registry.get(q.clientId)!)||epochs.get(q.clientId)!==this.sideEpoch[q.side]||!ready(candidates.find(c=>c.clientId===q.clientId)??q)).map(q=>this.registry.get(q.clientId)!));
     }catch(e){
       this.report('Order create failed '+JSON.stringify({venue,markets:quotes.map(q=>q.contract.marketId),...errorDetails(e)}));
+      // Only ambiguous transport writes take this recovery path. Invalid IDs,
+      // contradictory responses and non-transient errors retain their original
+      // fail-closed treatment. Never submit the same create again.
+      if(venue==='kalshi'&&ambiguousWrite&&this.transport.kalshiCreateEvidence&&!this.halted){
+        const recovery=this.ambiguousCreate??={startedAt:this.now(),ids:new Set<string>(),markets:new Set<string>(),absentSince:new Map<string,number>()};
+        for(const q of quotes){if(this.locallyUnsent.has(q.clientId)||this.definiteRejected.has(q.clientId))continue;recovery.ids.add(q.clientId);recovery.markets.add(q.contract.marketId);}
+        this.ledger.recordAudit('ambiguous-create:'+recovery.startedAt,'ambiguous_create_pending',this.now(),{...this.ambiguousCreateRecovery,...errorDetails(e)});
+        this.report('Kalshi ambiguous create paused; reconciling without retry '+JSON.stringify(this.ambiguousCreateRecovery));
+        await this.cancelAll('ambiguous create reconciliation pause');
+        return;
+      }
       // Block new orders immediately, even on the other venue, while identifying any accepted IDs.
       this.halt('ambiguous order placement: no automatic retry');
       try{
@@ -442,6 +463,7 @@ export class LiveManager{
           // Only definitive single-order not_found + a fresh not_found read can wait for
           // the normal reconciliation tick. No release; the 7s cancellation deadline remains.
           if(chunk.length===1&&this.transport.deferCancelConfirmation&&isNotFound(cancelError)&&this.deferOrderRead(o,e))return;
+          if(this.awaitingCreateIdentity(o.contract.venue,o.contract.marketId)&&(isNotFound(e)||transientReadError(e)))return;
           const key=marketKey(o.contract.venue,o.contract.marketId);
           if((isNotFound(e)||transientReadError(e))&&(this.quarantined(o.contract.venue,o.contract.marketId)||this.marketQuarantine(o.contract.venue,o.contract.marketId,'cancel verification unconfirmed: '+detail.message,this.venueNet.get(key)??0,null)))return;
           if(!this.deferMaintenanceRead(e))this.halt('unable to verify cancellation: '+detail.message);
@@ -529,12 +551,120 @@ export class LiveManager{
     }
     return !this.halted;
   }
+  /** Preserve the recovery gate until the ordinary OMS reconciliation is clean. */
+  private async reconcileAmbiguousCreate(){
+    const recovery=this.ambiguousCreate;
+    this.checkSessionLoss();
+    if(!recovery||this.halted||this.submitting)return false;
+    if(this.maintenancePending()){recovery.absentSince.clear();return false;}
+    const orders=[...recovery.ids].map(id=>this.registry.get(id)!);
+    const evidence=await this.transport.kalshiCreateEvidence!(orders);
+    if(this.halted)return false;
+    const {account,orders:recent,fills}=evidence;
+    if(account.venue!=='kalshi'||account.free<0n||account.total<account.free)throw new Error('invalid Kalshi create account evidence');
+    const scoped=this.scopeSnapshot([account])[0],open=scoped.orders;
+    const observations=[...recent,...open.filter(o=>recovery.markets.has(o.marketId))];
+    // Bind exact IDs, never price/size lookalikes. Apply exact REST trade IDs
+    // only for matched orders, using the same fill deduplication as private WS.
+    for(const original of orders){
+      if(this.confirmedAbsentCreates.has(original.clientId)){
+        if(observations.some(o=>o.clientId===original.clientId))throw new Error('exchange order contradicts reconciled absence');
+        continue;
+      }
+      const matches=observations.filter(o=>o.clientId===original.clientId||original.venueOrderId!==undefined&&o.id===original.venueOrderId);
+      if(new Set(matches.map(o=>o.id)).size>1||matches.some(o=>o.venue!=='kalshi'||o.marketId!==original.contract.marketId||o.clientId!==undefined&&o.clientId!==original.clientId))throw new Error('Kalshi create reconciliation identity mismatch');
+      if(!matches.length)continue;
+      const id=matches[0].id,k=this.key('kalshi',id);
+      this.registry.acknowledge(original.clientId,id,this.now());
+      recovery.absentSince.delete(original.clientId);
+      const buffered=this.bufferedFills.get(k)??[];this.bufferedFills.delete(k);
+      for(const f of buffered)this.onFill(f);
+      const restFills=fills.filter(f=>f.orderId===id);
+      if(restFills.some(f=>f.venue!=='kalshi'||f.marketId!==original.contract.marketId||f.side!==original.side||f.qty<=0||f.maker===undefined)||new Set(restFills.map(f=>f.fillId)).size!==restFills.length)throw new Error('Kalshi create fill identity mismatch');
+      const unseen=restFills.filter(f=>!this.seen.has(this.key(f.venue,f.fillId)));
+      const expected=Math.max(...matches.map(o=>o.filled));
+      // Use actual executions only when the order's cumulative count agrees.
+      // A lagged fill page or cumulative state is not a license to invent fills.
+      if(this.registry.get(original.clientId)!.filled+unseen.reduce((n,f)=>n+f.qty,0)===expected){
+        for(const f of unseen.sort((a,b)=>a.atMs-b.atMs)){
+          this.ledger.recordAudit('create-recovered-fill:'+f.fillId,'ambiguous_create_rest_fill',this.now(),{orderId:id,fillId:f.fillId,market:f.marketId,venue:'kalshi'});
+          this.onFill({...f,venueFillTsMs:f.atMs,localRecvTsMs:this.now()});
+        }
+      }
+      const earlier=this.unknownObs.get(k);this.unknownObs.delete(k);if(earlier)this.onOrder(earlier);
+      // Prefer the highest execution count and terminal state over a stale open snapshot.
+      const terminal=(o:OrderObservation)=>Number(['FILLED','CANCELED','REJECTED','EXPIRED'].includes(o.status));
+      this.onOrder(matches.sort((a,b)=>b.filled-a.filled||terminal(b)-terminal(a))[0]);
+    }
+    if(this.halted)return false;
+    // Cancel confirmed resting orders only. Retry an old cancellation only
+    // after an authoritative open-order snapshot shows it is still resting.
+    for(const obs of open){
+      const o=this.registry.byExchange('kalshi',obs.id);
+      if(o&&!isTerminal(o)&&this.cancelSent.has(o.clientId)&&this.now()-this.cancelSent.get(o.clientId)!>=7000)this.cancelSent.delete(o.clientId);
+    }
+    await this.cancelMany(this.registry.active);
+    if(this.halted)return false;
+    const fillTotals=new Map<string,number>();
+    for(const f of fills){
+      if(!recovery.markets.has(f.marketId)||f.qty<=0)throw new Error('invalid Kalshi create fill evidence');
+      const o=this.registry.byExchange('kalshi',f.orderId);
+      if(!o||o.contract.marketId!==f.marketId){recovery.absentSince.clear();return false;}
+      fillTotals.set(f.orderId,(fillTotals.get(f.orderId)??0)+f.qty);
+    }
+    const balanced=[...recovery.markets].every(m=>(this.venueNet.get(marketKey('kalshi',m))??0)===(scoped.positions.find(p=>p.marketId===m)?.netYes??0));
+    const unexplainedOrder=observations.some(o=>!this.registry.byExchange('kalshi',o.id));
+    const fillsVerified=[...fillTotals].every(([id,size])=>size<=this.registry.byExchange('kalshi',id)!.filled);
+    // Any unexplained order, fill, position or private observation resets
+    // absence evidence. Read-replica lag is not proof of non-execution.
+    if(!balanced||unexplainedOrder||!fillsVerified||this.ahead.size||this.unknownObs.size||this.bufferedFills.size||open.length||this.cancelling.size){recovery.absentSince.clear();return false;}
+    let resolved=true;
+    for(const id of recovery.ids){
+      const o=this.registry.get(id)!;
+      if(o.venueOrderId){
+        // Require matching terminal historical REST state even after private confirmation.
+        if(!isTerminal(o)||!recent.some(r=>r.id===o.venueOrderId&&r.filled===o.filled&&['FILLED','CANCELED','REJECTED','EXPIRED'].includes(r.status)))resolved=false;
+        continue;
+      }
+      if(this.confirmedAbsentCreates.has(id))continue;
+      if(o.status!=='PENDING'||o.filled!==0||o.createdMs===undefined||this.now()-recovery.startedAt<CREATE_ABSENCE_AGE_MS||this.now()-o.createdMs<CREATE_ABSENCE_AGE_MS){resolved=false;continue;}
+      const first=recovery.absentSince.get(id);
+      if(first===undefined){recovery.absentSince.set(id,this.now());resolved=false;}
+      else if(this.now()-first<CREATE_ABSENCE_READ_GAP_MS)resolved=false;
+    }
+    if(!resolved)return false;
+    for(const id of recovery.ids){
+      const o=this.registry.get(id)!;
+      if(!o.venueOrderId&&!this.confirmedAbsentCreates.has(id)){
+        this.confirmedAbsentCreates.add(id);this.registry.transition(id,'REJECTED',this.now());this.capital.release(id);
+      }
+    }
+    return true;
+  }
   async reconcile(resolveSettlement?:(c:CanonicalContract)=>Promise<boolean|undefined>,cleanRolloverFromMs?:number){
     this.reconcileReadError=undefined;
     if(!this.armed)return false;
     try{
+      const recovering=this.ambiguousCreate&&!this.halted?this.ambiguousCreate:undefined;
+      if(recovering){
+        try{if(!await this.reconcileAmbiguousCreate())return false;}
+        catch(e){
+          const detail=errorDetails(e);recovering.absentSince.clear();
+          this.report('Kalshi ambiguous create evidence unavailable '+JSON.stringify({...this.ambiguousCreateRecovery,...detail}));
+          if([401,403].includes(Number(detail.status)))this.halt('create reconciliation authentication failed: '+detail.message);
+          else this.reconcileReadError=e;
+          return false;
+        }
+      }
       for(;;){
-        try{return await this.reconcileOnce(resolveSettlement,cleanRolloverFromMs);}
+        try{
+          const ok=await this.reconcileOnce(resolveSettlement,cleanRolloverFromMs);
+          if(ok&&recovering&&this.ambiguousCreate===recovering&&!this.halted){
+            this.ledger.recordAudit('ambiguous-create-reconciled:'+recovering.startedAt,'ambiguous_create_reconciled',this.now(),{...this.ambiguousCreateRecovery,orders:[...recovering.ids].map(id=>{const o=this.registry.get(id)!;return {clientId:id,orderId:o.venueOrderId,status:this.confirmedAbsentCreates.has(id)?'ABSENT':o.status,filled:o.filled};})});
+            this.report('Kalshi ambiguous create reconciled; quoting may resume '+JSON.stringify(this.ambiguousCreateRecovery));this.ambiguousCreate=undefined;
+          }
+          return ok&&!this.ambiguousCreatePending;
+        }
         catch(e){
           if(!(e instanceof PositionDiscrepancyError))throw e;
           if(await this.retryPosition(e))continue;
@@ -743,7 +873,7 @@ export class LiveManager{
           this.report('position_discrepancy_reconciled '+JSON.stringify(data));this.positionRecovery.delete(key);
         }
       }
-      return complete&&!this.positionRecovery.size&&(cleanRolloverFromMs===undefined||startedAt>=cleanRolloverFromMs&&positionsVerified&&clean&&!this.ahead.size&&!this.reducing.size&&!this.cancelling.size&&!this.unknownObs.size&&!this.bufferedFills.size);
+      return complete&&!this.positionRecovery.size&&(!this.ambiguousCreatePending||positionsVerified&&clean&&!this.ahead.size&&!this.reducing.size&&!this.cancelling.size&&!this.unknownObs.size&&!this.bufferedFills.size)&&(cleanRolloverFromMs===undefined||startedAt>=cleanRolloverFromMs&&positionsVerified&&clean&&!this.ahead.size&&!this.reducing.size&&!this.cancelling.size&&!this.unknownObs.size&&!this.bufferedFills.size);
   }
   settle(c:CanonicalContract,yes:boolean){
     const key=marketKey(c.venue,c.marketId);if(this.settled.has(key)||this.registry.active.some(o=>marketKey(o.contract.venue,o.contract.marketId)===key))return;

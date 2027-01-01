@@ -11,7 +11,7 @@ import type {KalshiClient} from './kalshi/client.js';
 import {PolyExecutor} from './polymarket-us/executor.js';
 import {PolyCreateSkipped} from './polymarket-us/create-guard.js';
 import type {PolyClient} from './polymarket-us/client.js';
-import {kalshiAccount,polyAccount,orderStatus,kalshiRecentOrders,kalshiOpenOrders,polyOpenOrders,polyRecentTradeCount,positionRecoveryEvidence,type OrderObservation} from './account.js';
+import {kalshiAccount,polyAccount,orderStatus,kalshiRecentOrders,kalshiRecentFillEvidence,kalshiOpenOrders,polyOpenOrders,polyRecentTradeCount,positionRecoveryEvidence,type OrderObservation} from './account.js';
 import type {MarketScope} from './market-scope.js';
 import {log,logThrottled} from '../core/logger.js';
 
@@ -148,6 +148,22 @@ export async function createLiveTransport(k:KalshiClient|undefined,p:PolyClient|
     cancel(venue:Venue,id:string,market:string){requireScope(venue,market);return venue==='kalshi'?routing!.cancel(id,market,halted?'emergency':true):cancelEntries(venue,[{orderId:id,marketId:market}],halted?'emergency':true);},
     inspect:(venue,id)=>{requireVenue(venue);return orderStatus(k,p,venue,id,halted?'emergency':true);},accounts,
     positionRecoveryEvidence:(venue,market,sinceMs)=>{requireScope(venue,market);return positionRecoveryEvidence(k,p,venue,market,sinceMs);},
+    async kalshiCreateEvidence(orders){
+      requireVenue('kalshi');
+      const byMarket=new Map<string,number>();
+      for(const o of orders){
+        requireScope('kalshi',o.contract.marketId);
+        if(o.contract.venue!=='kalshi'||o.createdMs===undefined)throw new Error('invalid Kalshi create recovery scope');
+        byMarket.set(o.contract.marketId,Math.min(o.createdMs,byMarket.get(o.contract.marketId)??Infinity));
+      }
+      // No partial success may be interpreted as absence.
+      const [account,markets]=await Promise.all([kalshiAccount(k!,marketScope,true),Promise.all([...byMarket].map(([market,since])=>readContext({venue:'kalshi',market,operation:'account'},async()=>{
+        const [orders,fills]=await Promise.all([kalshiRecentOrders(k!,market,since,true),kalshiRecentFillEvidence(k!,market,since)]);
+        if(orders.some(o=>o.marketId!==market))throw new Error('Kalshi create order scope mismatch');
+        return {orders,fills};
+      })))]);
+      return {account,orders:markets.flatMap(x=>x.orders),fills:markets.flatMap(x=>x.fills)};
+    },
     async reconcileCreate(orders){
       const matched=new Map<string,OrderObservation>(),byMarket=new Map<string,typeof orders[number][]>();
       for(const o of orders){requireScope(o.contract.venue,o.contract.marketId);const key=o.contract.venue+':'+o.contract.marketId,xs=byMarket.get(key)??[];xs.push(o);byMarket.set(key,xs);}
