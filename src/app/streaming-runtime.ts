@@ -375,7 +375,9 @@ export async function runStreaming(live:boolean){
       }
       if(marketRecovery.pending&&recoveryFrom!==undefined&&marketGenAtStart===marketGen&&marketRecovery.confirm(recoveryGen,resyncBooksFresh(),!m.halted&&!m.submitting&&!m.registry.active.length))log('PolyUS market sequence resynced after clean reconciliation');
       if(stopping||m.halted||!privateSubscribed()||privateGen!==privateEpoch||marketGenAtStart!==marketGen||epoch!==(maintenance?.generation??0)||inMaintenance()){accountRetry.succeeded(Date.now());return;}
-      for(const [r,ticket] of tickets)r.confirm(ticket,!m.submitting&&!m.registry.active.length);
+      // A re-subscription ACK alone cannot restore Kalshi readiness. A market
+      // overflow clears cached books; require fresh snapshots and clean accounts.
+      for(const [r,ticket] of tickets)r.confirm(ticket,!m.submitting&&!m.registry.active.length&&(r.venue!=='kalshi'||resyncBooksFresh()));
       if(!marketRecovery.pending&&!recoveryPending()&&!m.halted)liveReconciled=true;maintenance?.confirmReconciled(epoch);
     }}if(ok)accountRetry.succeeded(Date.now());}
     else{let ok=true;for(const c of m.contracts){if(c.windowEndMs<=Date.now()&&m.hasExposure(c)){if(!await settlementRetry.run(c,()=>settlement(k,p,c),yes=>m.settle(c,yes)))ok=false;}}

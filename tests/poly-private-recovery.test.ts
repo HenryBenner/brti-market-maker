@@ -4,7 +4,7 @@ import {setImmediate} from 'node:timers/promises';
 import {PolyPrivateStream,parsePolyFill,parsePolyOrderUpdate} from '../src/venues/polymarket-us/private-stream.js';
 import {VenueWsRecovery,wsReconnectSettings} from '../src/app/poly-private-recovery.js';
 import {KalshiAuth} from '../src/venues/kalshi/auth.js';
-import {openKalshiStream,KalshiPrivateSubscriptions,KALSHI_PRIVATE_CHANNELS,parseKalshiFill} from '../src/venues/kalshi/market-stream.js';
+import {openKalshiStream,KalshiBooks,KalshiPrivateSubscriptions,KALSHI_PRIVATE_CHANNELS,parseKalshiFill} from '../src/venues/kalshi/market-stream.js';
 import {kalshiOrder} from '../src/venues/account.js';
 import {classifyWsClose,classifyWsError,type WsDisconnect} from '../src/venues/ws-disconnect.js';
 import {openPolyMarketStream} from '../src/venues/polymarket-us/market-stream.js';
@@ -31,7 +31,7 @@ class FakeSocket extends EventTarget{
 }
 const slug='cpc-btc-updown-15m-2026-12-25-0245z';
 const good:RuntimeQuoteState={stopping:false,managerHalted:false,guardHalted:false,marketFailure:false,feedFailure:false,privateReady:true,live:true,discoveryAgeMs:0,accountAgeMs:0,maintenance:false};
-function harness(venue:Venue='polymarket-us',maxAttempts=5){
+function harness(venue:Venue='polymarket-us',maxAttempts=5,kalshiMarket=false){
   let now=1000,emergencies=0,placements=0,paused=0,stopped=false,bootstrapError:Error|undefined,accountError:Error|undefined,liveReconciled=true;
   const market=venue==='kalshi'?'KXBTC15M-TEST':slug,c=contract(venue,{marketId:market}),l=new Ledger(':memory:'),sockets:FakeSocket[]=[],cancels:string[]=[],logs:string[]=[];
   const manual:OrderObservation={venue:'polymarket-us',id:'manual',marketId:'soccer-example',status:'RESTING',filled:qty(0),remaining:qty(300)};
@@ -43,12 +43,25 @@ function harness(venue:Venue='polymarket-us',maxAttempts=5){
   },cancel:async(_v:Venue,id:string)=>{cancels.push(id);},inspect:async(_v,id)=>open.get(id)!,emergency:async()=>{emergencies++;}};
   const m=new LiveManager(t,l,500_000_000n,()=>now,s=>logs.push(s),liveRiskConfig(900,{SESSION_MAX_LOSS_DOLLARS:'10'}));m.bootstrap(accounts());m.track([c]);
   const poly=new PolyPrivateStream({auth:new PolyAuth('test',Buffer.alloc(32).toString('base64')),positions:async()=>({positions:{'soccer-example':{netPositionDecimal:'3.00'}},eof:true}),request:async()=>{if(bootstrapError)throw bootstrapError;return {balances:[{currency:'USD'}]};}},f=>{const fill=parsePolyFill(f);if(fill)m.onFill(fill);const obs=parsePolyOrderUpdate(f);if(obs)m.onOrder(obs);},(reason,detail)=>{liveReconciled=false;recovery.disconnected(reason,detail);},()=>{const ws=new FakeSocket();sockets.push(ws);return ws as unknown as WebSocket;},btc15mScope,()=>m.noteUnrelatedActivity('polymarket-us'));
-  let kalshiSocket:FakeSocket|undefined,subscriptions=new KalshiPrivateSubscriptions(),kalshiGen=0;
-  const kalshi={get ready(){return subscriptions.ready&&kalshiSocket?.readyState===WebSocket.OPEN;},connect(){const gen=++kalshiGen;subscriptions=new KalshiPrivateSubscriptions();openKalshiStream('wss://test.invalid/trade-api/ws/v2',new KalshiAuth('test',Buffer.alloc(32).toString('base64')),[],f=>{if(gen!==kalshiGen)return;subscriptions.observe(f);const fill=parseKalshiFill(f);if(fill)m.onFill(fill);if(f.type==='user_order')m.onOrder(kalshiOrder(f.msg));},(reason,detail)=>{if(gen!==kalshiGen)return;liveReconciled=false;recovery.disconnected(reason,detail);},()=>{},()=>{kalshiSocket=new FakeSocket();sockets.push(kalshiSocket);return kalshiSocket as unknown as WebSocket;});},close(){kalshiGen++;kalshiSocket?.close();}};
+  let kalshiSocket:FakeSocket|undefined,subscriptions=new KalshiPrivateSubscriptions(),kalshiGen=0,bookReady=false,books=new KalshiBooks();
+  const kalshi={
+    get ready(){return (kalshiMarket?bookReady:subscriptions.ready)&&kalshiSocket?.readyState===WebSocket.OPEN;},
+    connect(){
+      const gen=++kalshiGen;subscriptions=new KalshiPrivateSubscriptions();books=new KalshiBooks();bookReady=false;
+      openKalshiStream('wss://test.invalid/trade-api/ws/v2',new KalshiAuth('test',Buffer.alloc(32).toString('base64')),kalshiMarket?[market]:[],f=>{
+        if(gen!==kalshiGen)return;
+        if(kalshiMarket){const b=books.handle(f,now);if(b){bookReady=true;m.setBook(b);}return;}
+        subscriptions.observe(f);const fill=parseKalshiFill(f);if(fill)m.onFill(fill);if(f.type==='user_order')m.onOrder(kalshiOrder(f.msg));
+      },(reason,detail)=>{
+        if(gen!==kalshiGen)return;liveReconciled=false;bookReady=false;books.reset();m.resetBooks();recovery.disconnected(reason,detail);
+      },()=>{},()=>{kalshiSocket=new FakeSocket();sockets.push(kalshiSocket);return kalshiSocket as unknown as WebSocket;},!kalshiMarket);
+    },
+    close(){kalshiGen++;bookReady=false;books.reset();kalshiSocket?.close();}
+  };
   const stream=venue==='kalshi'?kalshi:poly;
   const recovery=new VenueWsRecovery(venue,{connect:()=>{stream.connect();},close:()=>stream.close(),subscribed:()=>stream.ready,stopped:()=>stopped||m.halted,pause:()=>{paused++;void m.cancelAll('rotation');},halt:r=>m.halt(r),report:s=>logs.push(s)},{...wsReconnectSettings(venue,{}),maxAttempts,baseMs:500,maxMs:10000},()=>now);
   const ready=()=>runtimeQuoteBlocks({...good,managerHalted:m.halted,haltReason:m.reason,privateReady:stream.ready&&liveReconciled&&!recovery.pending,polyPrivateRecovery:venue==='polymarket-us'&&recovery.pending,kalshiPrivateRecovery:venue==='kalshi'&&recovery.pending}).length===0;
-  const bootstrap=async()=>{const ws=sockets.at(-1)!;ws.open();if(venue==='kalshi'){for(const channel of KALSHI_PRIVATE_CHANNELS)ws.frame({type:'subscribed',msg:{channel}});}else ws.frame({requestId:'ORDER_SNAPSHOT',orderSubscriptionSnapshot:{eof:true}});await setImmediate();return ws;};
+  const bootstrap=async()=>{const ws=sockets.at(-1)!;ws.open();if(venue==='kalshi'){if(kalshiMarket)ws.frame({type:'orderbook_snapshot',sid:1,seq:1,msg:{market_ticker:market,yes_dollars_fp:[['0.40','1.00']],no_dollars_fp:[['0.40','1.00']]}});else for(const channel of KALSHI_PRIVATE_CHANNELS)ws.frame({type:'subscribed',msg:{channel}});}else ws.frame({requestId:'ORDER_SNAPSHOT',orderSubscriptionSnapshot:{eof:true}});await setImmediate();return ws;};
   const advance=(ms:number)=>{now+=ms;recovery.poll();};
   const discover=()=>recovery.discoverySucceeded(recovery.discoveryTicket());
   const reconcile=async(withDiscovery=true)=>{if(withDiscovery)discover();const gen=recovery.reconciliationTicket(),from=recovery.fromMs,subscribed=stream.ready;if(!subscribed)return false;const ok=await m.reconcile(undefined,from);if(ok&&!m.halted&&recovery.confirm(gen,!m.submitting&&!m.registry.active.length))liveReconciled=true;return ok;};
@@ -178,4 +191,66 @@ test('one venue recovery coalesces sibling socket failures and invalidates old d
   const r=new VenueWsRecovery('kalshi',{connect:()=>{attempts++;connected=true;},close:()=>{connected=false;},subscribed:()=>connected,stopped:()=>halted,pause:()=>{pauses++;},halt:()=>{halted=true;},report:()=>{}},{...wsReconnectSettings('kalshi',{}),baseMs:500,maxMs:10000},()=>now);
   r.disconnected('private EOF',{kind:'transport',closeCode:1006});r.disconnected('market EOF',{kind:'transport',closeCode:1006});now=500;r.poll();assert.equal(attempts,1);assert.equal(pauses,1);
   const old=r.discoveryTicket();connected=false;r.disconnected('market EOF',{kind:'transport',closeCode:1006});assert(!r.discoverySucceeded(old));now=1500;r.poll();assert(!r.discoverySucceeded(old));assert(r.discoverySucceeded(r.discoveryTicket()));assert(r.confirm(r.reconciliationTicket(),true));
+});
+
+for(const marketStream of [false,true]){
+  test('Kalshi '+(marketStream?'market':'private')+' subscription overflow pauses, cancels and re-subscribes with capped backoff',async t=>{
+    const h=harness('kalshi',5,marketStream);t.after(()=>{h.stop();h.l.close();});
+    const ws=await h.bootstrap();assert(h.ready());
+    await h.m.quote([h.newQuote('first')],h.ready);h.m.onOrder(h.open.get('oid-1')!);
+    ws.frame({type:'error',sid:1,msg:{code:25,msg:'Subscription buffer overflow'}});await setImmediate();
+    assert.equal(ws.readyState,WebSocket.CLOSED);assert(!h.ready());assert(!h.stream.ready);assert(!h.m.halted);
+    assert(h.recovery.pending);assert.deepEqual(h.cancels,['oid-1']);assert.equal(h.counts().emergencies,0);
+    // The close notification and following unsubscribe from the old socket
+    // must not start competing reconnect attempts.
+    ws.frame({type:'unsubscribed',sid:1});
+    await h.m.quote([h.newQuote('blocked')],h.ready);assert.equal(h.counts().placements,1);
+    const backoffs=[500,1000,2000,4000,8000,10000,10000];
+    for(const [i,backoff] of backoffs.entries()){
+      const count=h.sockets.length;h.advance(backoff-1);assert.equal(h.sockets.length,count);
+      h.advance(1);assert.equal(h.sockets.length,count+1);assert(!h.ready());
+      const replacement=await h.bootstrap();
+      assert.deepEqual(JSON.parse(replacement.sent[0]).params.channels,marketStream?['orderbook_delta','trade']:KALSHI_PRIVATE_CHANNELS);
+      assert(h.stream.ready);assert(!h.ready());
+      if(i===0){
+        assert(h.discover());assert.equal(await h.reconcile(false),false,'cancel still not confirmed');
+        // Confirm cancellation before the existing 7s safety deadline, even
+        // though subsequent connection attempts continue failing.
+        h.open.set('oid-1',{...h.open.get('oid-1')!,status:'CANCELED',remaining:qty(0)});
+      }
+      if(i<backoffs.length-1){
+        replacement.frame({type:'error',sid:1,msg:{code:'25',message:'Subscription buffer overflow'}});assert(!h.m.halted);
+      }
+    }
+    assert(h.discover());assert(!h.ready());
+    assert.equal(await h.reconcile(false),true);assert(h.ready());assert(!h.m.halted);
+    await h.m.quote([h.newQuote('resumed')],h.ready);assert.equal(h.counts().placements,2);
+    assert.equal(h.counts().emergencies,0);assert.equal(h.open.get('manual')!.status,'RESTING');
+  });
+}
+
+test('Kalshi recovers only explicit transient server subscription errors, not auth, configuration or parser faults',()=>{
+  const auth=new KalshiAuth('test',Buffer.alloc(32).toString('base64'));
+  const cases=[
+    [{code:25,msg:'Subscription buffer overflow'},'transport'],
+    [{message:'Subscription buffer overflow'},'transport'],
+    [{code:10,msg:'Channel error'},'transport'],
+    [{code:18,msg:'Command timeout'},'transport'],
+    [{code:27,msg:'Too many requests'},'transport'],
+    [{code:9,msg:'Authentication required'},'fatal'],
+    [{code:11,msg:'Invalid parameter'},'fatal'],
+    [{code:26,msg:'Subscription market limit exceeded'},'fatal'],
+    [{code:25,msg:'invalid API key'},'fatal'],
+    [{code:99,msg:'Subscription buffer overflow'},'fatal']
+  ] as const;
+  for(const [msg,kind] of cases){
+    const ws=new FakeSocket(),faults:WsDisconnect[]=[],reasons:string[]=[];
+    openKalshiStream('wss://test.invalid/trade-api/ws/v2',auth,['KXBTC15M-TEST'],()=>assert.fail('server error delivered to parser'),(reason,detail)=>{faults.push(detail);reasons.push(reason);},()=>{},()=>ws as unknown as WebSocket,false);
+    ws.open();ws.frame({type:'error',msg});
+    assert.equal(ws.readyState,WebSocket.CLOSED);assert.deepEqual(faults,[{kind}]);assert.match(reasons[0],/exchange subscription error/);
+  }
+  const ws=new FakeSocket(),faults:WsDisconnect[]=[];
+  openKalshiStream('wss://test.invalid/trade-api/ws/v2',auth,[],()=>{throw new Error('Subscription buffer overflow');},(_reason,detail)=>faults.push(detail),()=>{},()=>ws as unknown as WebSocket);
+  ws.open();ws.frame({type:'fill',msg:{}});
+  assert.deepEqual(faults,[{kind:'fatal'}],'parser exceptions remain fatal even if their message looks recoverable');
 });
